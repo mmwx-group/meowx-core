@@ -148,3 +148,14 @@ func TestPanelRealtimeConfig(t *testing.T) {
 		t.Fatalf("realtime-config = %+v", out)
 	}
 }
+
+func TestPanelDialOrderPrefersIPv4(t *testing.T) {
+	ips := []net.IPAddr{{IP: net.ParseIP("2001:db8::1")}, {IP: net.ParseIP("203.0.113.1")}, {IP: net.ParseIP("2001:db8::2")}, {IP: net.ParseIP("203.0.113.2")}}
+	got := panelDialOrder(ips)
+	want := []string{"203.0.113.1", "203.0.113.2", "2001:db8::1", "2001:db8::2"}
+	for i, ip := range got {
+		if ip.IP.String() != want[i] {
+			t.Fatalf("order = %v, want %v", got, want)
+		}
+	}
+}

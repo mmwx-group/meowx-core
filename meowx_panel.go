@@ -97,7 +97,7 @@ func panelDial(ctx context.Context, network, addr string) (net.Conn, error) {
 		}
 	}
 	var lastErr error
-	for _, ip := range ips {
+	for _, ip := range panelDialOrder(ips) {
 		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
 		if err == nil {
 			return conn, nil
@@ -105,6 +105,24 @@ func panelDial(ctx context.Context, network, addr string) (net.Conn, error) {
 		lastErr = err
 	}
 	return nil, lastErr
+}
+
+// IPv4 在前、IPv6 在后（各自保持解析结果的顺序）。解析结果按 RFC 6724 排，路由器有 IPv6 时 IPv6 在前；
+// 主控的 IPv6 线路（CDN、运营商）不通时常常是 TCP 连上了、TLS 握手时被重置（2026-11-29 用户实报 OpenWrt 登录
+// 「read: connection reset by peer」，本机地址是 IPv6），这时不会再换下一个地址试。主控与白名单本来就按 IPv4 加白，先走 IPv4
+func panelDialOrder(ips []net.IPAddr) []net.IPAddr {
+	out := make([]net.IPAddr, 0, len(ips))
+	for _, ip := range ips {
+		if ip.IP.To4() != nil {
+			out = append(out, ip)
+		}
+	}
+	for _, ip := range ips {
+		if ip.IP.To4() == nil {
+			out = append(out, ip)
+		}
+	}
+	return out
 }
 
 // 挪进 meowx 服务的 cgroup（名字取 /etc/config/meowx 的 routing.cgroup_name，缺省 meowx）。服务没在跑时这些目录不存在，

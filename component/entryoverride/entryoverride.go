@@ -109,6 +109,10 @@ type Result struct {
 	ChainID int64
 	Applied bool  // rev 比手上的大，换上了
 	Rev     int64 // 应用之后表里这个键的 rev（没换上时是原来的）
+	// 以下三项只在换上（Applied）时有意义，给外壳发「入口已切换」通知用（规格 miaomiaowuC Design/panel-notices.md）：
+	IPsChanged   bool // IP 集合真的变了（同一组 IP 换了个 rev 的重发为 false）
+	PortsChanged bool // 入口端口变了（覆盖还在用时才算）
+	InConfig     bool // 键是当前配置里某个节点的 server、端口也对得上（IP 或端口变了时才查）
 }
 
 // View 给控制接口 / 界面看的一条记录。
@@ -327,6 +331,7 @@ type change struct {
 func apply(source, scope, origin string, list []Update, ready bool, asOf time.Time) []Result {
 	t := now()
 	var results []Result
+	var resultPorts []Ports // 与 results 一一对应：这条 Update 的入口端口（查 InConfig 用）
 	var changes []change
 	tbl.mu.Lock()
 	changes = append(changes, tbl.expireLocked(t)...)
@@ -358,7 +363,8 @@ func apply(source, scope, origin string, list []Update, ready bool, asOf time.Ti
 			res.Applied = true
 			// 端口变了只有覆盖还在用时才值得记一行（撤销状态下端口用不上）
 			portsMoved := !samePorts(oldPorts, ports) && (len(old) > 0 || len(ips) > 0)
-			if !sameIPs(old, ips) || portsMoved {
+			res.IPsChanged, res.PortsChanged = !sameIPs(old, ips), portsMoved
+			if res.IPsChanged || portsMoved {
 				var removed []netip.Addr
 				if len(ips) > 0 {
 					removed = diffIPs(old, ips)
@@ -377,6 +383,7 @@ func apply(source, scope, origin string, list []Update, ready bool, asOf time.Ti
 		e.scopes = addScope(e.scopes, scope)
 		res.Rev = e.rev
 		results = append(results, res)
+		resultPorts = append(resultPorts, ports)
 	}
 	if ready {
 		for key, e := range tbl.entries {
@@ -405,6 +412,11 @@ func apply(source, scope, origin string, list []Update, ready bool, asOf time.Ti
 			closed = closeConnections(c.server, c.closePorts, c.removed)
 		}
 		logChange(c, closed, origin)
+	}
+	for i := range results {
+		if results[i].IPsChanged || results[i].PortsChanged {
+			results[i].InConfig = isServerKey(results[i].Server, resultPorts[i])
+		}
 	}
 	return results
 }

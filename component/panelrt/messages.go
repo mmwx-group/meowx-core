@@ -25,6 +25,18 @@ type message struct {
 	Ready      *bool              `json:"ready"`
 	Entries    []snapshotEntry    `json:"entries"`
 	Subs       *[]rawSubRev       `json:"subs"` // 没有这个字段（旧主控）= 这个主控来的全部订阅
+	// 主控直接给了标题的消息（任何不认识的 type，规格 miaomiaowuC Design/panel-notices.md）；收原样，不是字符串只当没有
+	Title json.RawMessage `json:"title"`
+	Body  json.RawMessage `json:"body"`
+}
+
+// textOf 字符串字段的值；不是字符串（或没有）回 ""。
+func textOf(raw json.RawMessage) string {
+	var s string
+	if len(raw) == 0 || json.Unmarshal(raw, &s) != nil {
+		return ""
+	}
+	return strings.TrimSpace(s)
 }
 
 type snapshotEntry struct {
@@ -146,8 +158,23 @@ func (c *channel) handleMessage(m *message, origin string, received time.Time) [
 			rev = received.UnixMilli() // 旧主控不带 rev：按收到的时间
 		}
 		chainID, _ := parseInt64(m.ChainID)
+		ips, names := parseIPs(m.HealthyIPs), parseNames(m.Names)
 		res := entryoverride.Apply(c.cfg.Base, c.scope, origin, entryoverride.Update{
-			Server: m.Domain, IPs: parseIPs(m.HealthyIPs), Ports: parsePorts(m.Ports), Names: parseNames(m.Names), Rev: rev, ChainID: chainID, Reason: m.Reason})
+			Server: m.Domain, IPs: ips, Ports: parsePorts(m.Ports), Names: names, Rev: rev, ChainID: chainID, Reason: m.Reason})
+		// 推送来的、刚换上的才交给外壳通知（拉取来的、rev 不比手上大的不是刚发生的事）
+		if origin == entryoverride.OriginPush && res.Applied {
+			ev := NoticeEvent{Kind: "entry", Base: c.cfg.Base, Server: res.Server, IPs: make([]string, 0, len(ips)),
+				Names: noticeNames(names, ips), Reason: strings.TrimSpace(m.Reason),
+				IPsChanged: res.IPsChanged, PortsChanged: res.PortsChanged, InConfig: res.InConfig}
+			seen := map[netip.Addr]bool{}
+			for _, ip := range ips {
+				if ip = ip.WithZone(""); !seen[ip] { // 同表里的写法：去重（parseIPs 已经 Unmap 过）
+					seen[ip] = true
+					ev.IPs = append(ev.IPs, ip.String())
+				}
+			}
+			emitNotice(ev)
+		}
 		// 推送的决定本机已经在用了（刚换上，或者之前就收到过）才回执；旧主控不带 rev，不回
 		if hasRev && res.Server != "" && res.Rev >= rev {
 			return []ack{{ChainID: chainID, Rev: rev}}
@@ -173,6 +200,11 @@ func (c *channel) handleMessage(m *message, origin string, received time.Time) [
 		c.noteEvent(m.Type)
 		if m.Subs != nil {
 			c.applySubSnapshot(*m.Subs)
+		}
+	default:
+		// 不认识的 type：带标题的交给外壳发通知，其余照旧忽略
+		if title := textOf(m.Title); title != "" && origin == "" {
+			emitNotice(NoticeEvent{Kind: "text", Base: c.cfg.Base, Type: m.Type, Title: title, Body: textOf(m.Body)})
 		}
 	}
 	return nil

@@ -1373,6 +1373,7 @@ proxies: # socks5
     # accept-routes: true # 是否接受 Tailnet 中发布的 subnet routes
     # exit-node: 100.64.0.1 # 使用指定 exit node，可填写节点 IP；也支持 auto:any
     # exit-node-allow-lan-access: true # 使用 exit node 时是否允许访问本地 LAN
+    # accept-inbound: true # MeowX：别的设备连这台设备的 Tailscale 地址时，转到本机物理网卡地址的同一端口（TCP / UDP；不转到 127.0.0.1，不转内核自己监听的端口），默认 false
     # 当目标不在 Tailscale 路由内时，连接会直接报错，不会回退到直连；
     # 访问公网需要配置可用的 exit-node，或接受覆盖目标网段的 subnet routes。
     # 一个出站代理的标识。当值不为空时，将使用指定的 proxy 发出 Tailscale 控制面和 DERP/STUN 等连接

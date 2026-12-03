@@ -90,6 +90,7 @@ func (c Cors) Apply(r chi.Router) {
 }
 
 func ReCreateServer(cfg *Config) {
+	noteSelfControllerPorts(cfg) // MeowX：见 meowx_selfports.go
 	go start(cfg)
 	go startTLS(cfg)
 	go startUnix(cfg)

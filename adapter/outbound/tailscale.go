@@ -50,6 +50,7 @@ type Tailscale struct {
 
 	unregisterDNSResolver func()
 	unregisterStatus      func() // MeowX：按名字取状态（见 tailscale_status.go）
+	unregisterInbound     func() // MeowX：入站转接（accept-inbound，见 tailscale_inbound_tsnet.go）
 }
 
 type TailscaleOption struct {
@@ -65,6 +66,9 @@ type TailscaleOption struct {
 	AcceptRoutes           *bool  `proxy:"accept-routes,omitempty"`
 	ExitNode               string `proxy:"exit-node,omitempty"`
 	ExitNodeAllowLANAccess *bool  `proxy:"exit-node-allow-lan-access,omitempty"`
+
+	// MeowX：别的设备连这台设备的喵窝地址时，转到本机物理网卡地址的同一端口（见 tailscale_inbound.go）。缺省关
+	AcceptInbound bool `proxy:"accept-inbound,omitempty"`
 }
 
 func init() {
@@ -182,6 +186,9 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 	outbound.dnsResolver = dns.NewResolverFromClient(dnsTransport)
 	outbound.unregisterDNSResolver = dns.RegisterTailscaleDnsClient(option.Name, dnsTransport)
 	outbound.unregisterStatus = registerTailscaleOutbound(option.Name, outbound)
+	if option.AcceptInbound {
+		outbound.unregisterInbound = outbound.registerInbound()
+	}
 	return outbound, nil
 }
 
@@ -473,6 +480,9 @@ func (t *Tailscale) Close() error {
 	}
 	if t.unregisterStatus != nil {
 		t.unregisterStatus()
+	}
+	if t.unregisterInbound != nil {
+		t.unregisterInbound()
 	}
 	t.startOnce.Do(func() {
 		t.startErr = errors.New("tailscale outbound closed")

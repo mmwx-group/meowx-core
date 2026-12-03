@@ -62,6 +62,7 @@ func (s *Server) SetService(service resolver.Service) {
 }
 
 func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service) {
+	defer noteSelfListenPort() // MeowX：见 meowx_selfports.go
 	if addr == address && service != nil {
 		server.SetService(service)
 		return

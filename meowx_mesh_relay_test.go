@@ -195,6 +195,8 @@ type fakeMaster struct {
 	relay  relayDesired     // 主控存的期望配置
 	paths  int              // 路径接口回的状态码（0 = 正常）
 	report int
+	// 别的测试自己的路由（先于下面固定的那几条）：回 false = 不认识；应答给 []byte 时原样当正文（不是 JSON 的应答）
+	extra func(inner map[string]any) (int, any, bool)
 }
 
 func newFakeMaster(t *testing.T) *fakeMaster {
@@ -243,6 +245,9 @@ func (m *fakeMaster) rpc(w http.ResponseWriter, r *http.Request) {
 	delete(inner, "ts")
 	status, resp := m.route(inner)
 	out, _ := json.Marshal(resp)
+	if b, ok := resp.([]byte); ok {
+		out = b
+	}
 	s2c, _ := chacha20poly1305.New(panelsecure.HKDF(shared, salt, panelsecure.InfoRPCServerToClient))
 	nonce := make([]byte, 12)
 	_, _ = rand.Read(nonce)
@@ -255,6 +260,11 @@ func (m *fakeMaster) route(inner map[string]any) (int, any) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls = append(m.calls, inner)
+	if m.extra != nil {
+		if status, resp, ok := m.extra(inner); ok {
+			return status, resp
+		}
+	}
 	switch fmt.Sprint(inner["method"], " ", inner["path"]) {
 	case "POST /user/mesh/paths":
 		if m.paths != 0 {

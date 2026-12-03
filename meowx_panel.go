@@ -14,6 +14,7 @@ package main
 //	meowx-core panel speedtest-grant <payload_hash>（测速榜上传凭证，外壳的测速页上传前要）
 //	meowx-core panel realtime-config（打印 {"base","token"}，外壳原样 PUT 给内核的 /meowx/realtime 接上实时通道）
 //	meowx-core panel extras [<config.yaml>]（节点的三网回程奖牌与解锁结论，按本地运行配置的节点名给出，meowx_extras.go）
+//	meowx-core panel local-rules preview | sync | list（把外壳的「本地规则」同步到主控，请求走标准输入，meowx_localrules.go）
 //
 // 加密信道与 iOS / Android 客户端同一套（主控 /api/secure/cert + /api/secure/rpc）：许可证服务用 Ed25519 签发的主控证书
 // → 每次请求一把临时 X25519 密钥 + HKDF-SHA256 派生收发两把 key → ChaCha20-Poly1305。
@@ -174,7 +175,7 @@ func panelMain(args []string) int {
 	}
 	panelBypassProxy()
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: meowx-core panel login <link> | status | profile | subscriptions | firewall | report | logout | po0 … | ggy … | akile … | mesh … | speedtest-grant <payload_hash> | realtime-config | extras [<config.yaml>]")
+		fmt.Fprintln(os.Stderr, "usage: meowx-core panel login <link> | status | profile | subscriptions | firewall | report | logout | po0 … | ggy … | akile … | mesh … | speedtest-grant <payload_hash> | realtime-config | extras [<config.yaml>] | local-rules preview|sync|list …")
 		return 2
 	}
 	var out any
@@ -214,6 +215,8 @@ func panelMain(args []string) int {
 		out, err = panelRealtimeConfig()
 	case "extras":
 		out, err = panelExtras(args[1:])
+	case "local-rules":
+		out, err = localRulesMain(args[1:], os.Stdin)
 	case "logout":
 		err = os.Remove(panelStatePath)
 		if errors.Is(err, os.ErrNotExist) {

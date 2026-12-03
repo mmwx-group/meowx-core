@@ -13,6 +13,7 @@ package main
 //	meowx-core panel mesh status | sites … | enroll … | devices | view | delete … | relay … | paths … | tick …（喵窝，meowx_mesh.go / meowx_mesh_relay.go）
 //	meowx-core panel speedtest-grant <payload_hash>（测速榜上传凭证，外壳的测速页上传前要）
 //	meowx-core panel realtime-config（打印 {"base","token"}，外壳原样 PUT 给内核的 /meowx/realtime 接上实时通道）
+//	meowx-core panel extras [<config.yaml>]（节点的三网回程奖牌与解锁结论，按本地运行配置的节点名给出，meowx_extras.go）
 //
 // 加密信道与 iOS / Android 客户端同一套（主控 /api/secure/cert + /api/secure/rpc）：许可证服务用 Ed25519 签发的主控证书
 // → 每次请求一把临时 X25519 密钥 + HKDF-SHA256 派生收发两把 key → ChaCha20-Poly1305。
@@ -96,7 +97,7 @@ func panelDial(ctx context.Context, network, addr string) (net.Conn, error) {
 		}
 	}
 	var lastErr error
-	for _, ip := range ips {
+	for _, ip := range panelDialOrder(ips) {
 		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
 		if err == nil {
 			return conn, nil
@@ -104,6 +105,24 @@ func panelDial(ctx context.Context, network, addr string) (net.Conn, error) {
 		lastErr = err
 	}
 	return nil, lastErr
+}
+
+// IPv4 在前、IPv6 在后（各自保持解析结果的顺序）。解析结果按 RFC 6724 排，路由器有 IPv6 时 IPv6 在前；
+// 主控的 IPv6 线路（CDN、运营商）不通时常常是 TCP 连上了、TLS 握手时被重置（2026-11-29 用户实报 OpenWrt 登录
+// 「read: connection reset by peer」，本机地址是 IPv6），这时不会再换下一个地址试。主控与白名单本来就按 IPv4 加白，先走 IPv4
+func panelDialOrder(ips []net.IPAddr) []net.IPAddr {
+	out := make([]net.IPAddr, 0, len(ips))
+	for _, ip := range ips {
+		if ip.IP.To4() != nil {
+			out = append(out, ip)
+		}
+	}
+	for _, ip := range ips {
+		if ip.IP.To4() == nil {
+			out = append(out, ip)
+		}
+	}
+	return out
 }
 
 // 挪进 meowx 服务的 cgroup（名字取 /etc/config/meowx 的 routing.cgroup_name，缺省 meowx）。服务没在跑时这些目录不存在，
@@ -155,7 +174,7 @@ func panelMain(args []string) int {
 	}
 	panelBypassProxy()
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: meowx-core panel login <link> | status | profile | subscriptions | firewall | report | logout | po0 … | ggy … | akile … | mesh … | speedtest-grant <payload_hash> | realtime-config")
+		fmt.Fprintln(os.Stderr, "usage: meowx-core panel login <link> | status | profile | subscriptions | firewall | report | logout | po0 … | ggy … | akile … | mesh … | speedtest-grant <payload_hash> | realtime-config | extras [<config.yaml>]")
 		return 2
 	}
 	var out any
@@ -193,6 +212,8 @@ func panelMain(args []string) int {
 		}
 	case "realtime-config":
 		out, err = panelRealtimeConfig()
+	case "extras":
+		out, err = panelExtras(args[1:])
 	case "logout":
 		err = os.Remove(panelStatePath)
 		if errors.Is(err, os.ErrNotExist) {

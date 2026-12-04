@@ -5,6 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -160,5 +165,140 @@ func TestProbeEntries(t *testing.T) {
 	}
 	if _, err := ProbeEntries(context.Background(), "", 99); err == nil {
 		t.Fatal("unknown chain must fail")
+	}
+}
+
+// 单独运行的外壳（OpenWrt / 飞牛）：固定的入口自动回退时经 hook 交出去——exec 追加 "entry_pin_released" 与 JSON 正文、
+// 环境变量 MEOWX_EVENT / MEOWX_EVENT_JSON；url POST 同一份 JSON。不配 hook 时什么都不调。
+func TestPinReleasedHook(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("exec hook test uses /bin/sh")
+	}
+	setup(t, "hk-entry.example.com:50520")
+	out := filepath.Join(t.TempDir(), "hook.log")
+	var mu sync.Mutex
+	var posted []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		posted = append(posted, body)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	const base = "https://panel.example.com"
+	apply := func(rev int64, cHealthy bool) {
+		m := adminFailover(rev, "probe", cHealthy)
+		data, _ := json.Marshal(m["candidates"])
+		entryoverride.Apply(base, entryoverride.ScopeUser, entryoverride.OriginPush, entryoverride.Update{
+			Server: "hk-entry.example.com", IPs: parseIPs([]string{"203.0.113.11"}), Rev: rev, ChainID: 7,
+			Ports: entryoverride.PortList(50520), Names: map[string]string{"203.0.113.11": "香港入口 A"},
+			Candidates: parseCandidates(data), Group: "香港入口组", Strategy: "lowest_latency"})
+	}
+
+	// 不配 hook：回退照常，什么都不调
+	apply(1, true)
+	if _, err := SetEntryPin(base, 7, "198.51.100.7"); err != nil {
+		t.Fatal(err)
+	}
+	apply(1, false)
+	time.Sleep(100 * time.Millisecond)
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatal("exec hook ran without being configured")
+	}
+
+	hook := &Hook{
+		Exec: []string{"/bin/sh", "-c", `printf '%s|%s|%s\n' "$1" "$MEOWX_EVENT" "$2" >> "` + out + `"`, "meowx-hook"},
+		URL:  srv.URL + "/api/internal/subscription-changed",
+	}
+	subs.setHook(hook)
+	t.Cleanup(func() { subs.setHook(nil) })
+	apply(2, true)
+	if _, err := SetEntryPin(base, 7, "198.51.100.7"); err != nil {
+		t.Fatal(err)
+	}
+	apply(2, false)
+
+	waitFor(t, 3*time.Second, "exec hook", func() bool { data, _ := os.ReadFile(out); return strings.Count(string(data), "\n") == 1 })
+	data, _ := os.ReadFile(out)
+	parts := strings.SplitN(strings.TrimSpace(string(data)), "|", 3)
+	if len(parts) != 3 || parts[0] != "entry_pin_released" || parts[1] != "entry_pin_released" {
+		t.Fatalf("exec hook line = %q", data)
+	}
+	var execBody map[string]any
+	if err := json.Unmarshal([]byte(parts[2]), &execBody); err != nil {
+		t.Fatalf("exec hook json = %q: %v", parts[2], err)
+	}
+	waitFor(t, 3*time.Second, "url hook", func() bool { mu.Lock(); defer mu.Unlock(); return len(posted) == 1 })
+	mu.Lock()
+	body := posted[0]
+	mu.Unlock()
+	for _, b := range []map[string]any{execBody, body} {
+		following, _ := b["following"].([]any)
+		ips, _ := b["ips"].([]any)
+		if b["kind"] != "entry_pin_released" || b["panel"] != base || b["chainId"] != float64(7) || b["ip"] != "198.51.100.7" ||
+			b["name"] != "深圳入口 C" || b["group"] != "香港入口组" || b["reason"] != "unhealthy" ||
+			len(following) != 1 || following[0] != "香港入口 A" || len(ips) != 1 || ips[0] != "203.0.113.11" || b["at"] == nil {
+			t.Fatalf("hook body = %+v", b)
+		}
+		if _, ok := b["key"]; ok {
+			t.Fatalf("pin hook must not carry a subscription key: %+v", b)
+		}
+	}
+}
+
+// 探测时：这条链来自已登录的通道 → 经加密 RPC 拉一次 entry-state，按同 rev 补字段换上最新的到出口延迟，回包每项带 exitMs。
+// 拉不到（旧主控 404）照样回探测结果，exitMs 用记录里现有的。
+func TestProbeEntriesPullsExitMs(t *testing.T) {
+	setup(t, "hk-entry.example.com:50520")
+	old := probeDial
+	t.Cleanup(func() { probeDial = old })
+	probeDial = func(ctx context.Context, addr string) (net.Conn, error) {
+		a, b := net.Pipe()
+		_ = b.Close()
+		return a, nil
+	}
+	p := newFakePanel(t)
+	p.tokens["admin"] = true
+	p.onConnect = func(c *fakeWS) { _ = c.send(adminFailover(1794000123456, "failover", true)) }
+	if err := Configure([]Channel{{Base: p.base, Token: "admin"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 3*time.Second, "candidates", func() bool { v, ok := entryView("hk-entry.example.com"); return ok && len(v.Candidates) == 4 })
+
+	// 旧主控（拉取接口 404）：用记录里的 38 / 52 / 31
+	res, err := ProbeEntries(context.Background(), "", 7)
+	if err != nil || len(res) != 3 || res[0].Ms == nil || res[0].ExitMs == nil || *res[0].ExitMs != 38 || *res[2].ExitMs != 31 {
+		data, _ := json.Marshal(res)
+		t.Fatalf("probe without entry-state = %s %v", data, err)
+	}
+
+	// 主控有拉取接口：同一个 rev，到出口延迟变了
+	p.mu.Lock()
+	p.entryState = map[string]any{"ready": true, "entries": []any{map[string]any{
+		"server": "hk-entry.example.com", "chainId": 7, "ips": []string{"203.0.113.11"}, "rev": int64(1794000123456), "ports": []int{50520},
+		"candidates": []any{
+			map[string]any{"ip": "203.0.113.11", "name": "香港入口 A", "healthy": true, "exitMs": 40},
+			map[string]any{"ip": "203.0.113.12", "name": "香港入口 B", "healthy": true},
+			map[string]any{"ip": "198.51.100.7", "name": "深圳入口 C", "healthy": true, "exitMs": 25},
+			map[string]any{"ip": "198.51.100.9", "name": "广州入口 D", "healthy": false},
+		}}}}
+	before := len(p.rpcAuths)
+	p.mu.Unlock()
+	res, err = ProbeEntries(context.Background(), p.base, 7)
+	if err != nil || len(res) != 3 || *res[0].ExitMs != 40 || res[1].ExitMs != nil || *res[2].ExitMs != 25 {
+		data, _ := json.Marshal(res)
+		t.Fatalf("probe with entry-state = %s %v", data, err)
+	}
+	p.mu.Lock()
+	calls := p.rpcAuths[before:]
+	p.mu.Unlock()
+	if len(calls) != 1 || calls[0]["path"] != "/user/forward/entry-state" || calls[0]["token"] != "admin" {
+		t.Fatalf("rpc calls = %+v", calls)
+	}
+	data, _ := json.Marshal(res)
+	if !strings.Contains(string(data), `{"ip":"198.51.100.7","ms":`) || !strings.Contains(string(data), `"exitMs":25}`) {
+		t.Fatalf("probe JSON = %s", data)
 	}
 }

@@ -310,16 +310,7 @@ func (c *channel) pull() {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(c.ctx, 30*time.Second)
 	defer cancel()
-	if body, err := rpcGet(ctx, c.cfg, "/user/forward/entry-state"); err == nil {
-		var st struct {
-			Ready   *bool           `json:"ready"`
-			Entries []snapshotEntry `json:"entries"`
-		}
-		if json.Unmarshal(body, &st) == nil && (st.Ready != nil || st.Entries != nil) {
-			c.noteEvent("entry_state")
-			c.applySnapshot(st.Ready != nil && *st.Ready, st.Entries, entryoverride.OriginPull, start)
-		}
-	} else if !errors.Is(err, errNotFound) && c.ctx.Err() == nil {
+	if err := c.pullEntryState(ctx, start); err != nil && !errors.Is(err, errNotFound) && c.ctx.Err() == nil {
 		log.Debugln("[MeowX] 实时通道 %s：拉入口状态失败（%s）", c.host(), err)
 	}
 	if body, err := rpcGet(ctx, c.cfg, "/user/subscription-revs"); err == nil {
@@ -336,6 +327,24 @@ func (c *channel) pull() {
 	c.mu.Lock()
 	c.lastPullAt = time.Now()
 	c.mu.Unlock()
+}
+
+// pullEntryState 经加密 RPC 拉一次 GET /user/forward/entry-state 并应用（同一份快照的规则；管理员连接的条目带候选，
+// 同 rev 的补上候选与到出口延迟）。start = 请求发出的时间（快照只清这之前确认过的键）。
+func (c *channel) pullEntryState(ctx context.Context, start time.Time) error {
+	body, err := rpcGet(ctx, c.cfg, "/user/forward/entry-state")
+	if err != nil {
+		return err
+	}
+	var st struct {
+		Ready   *bool           `json:"ready"`
+		Entries []snapshotEntry `json:"entries"`
+	}
+	if json.Unmarshal(body, &st) == nil && (st.Ready != nil || st.Entries != nil) {
+		c.noteEvent("entry_state")
+		c.applySnapshot(st.Ready != nil && *st.Ready, st.Entries, entryoverride.OriginPull, start)
+	}
+	return nil
 }
 
 func roundDuration(d time.Duration) time.Duration {

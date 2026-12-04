@@ -30,7 +30,12 @@ import (
 //	PUT    /meowx/entries/pin    {"chainId":7,"ip":"…","source"?:"<主控地址>"} 本机固定到这个入口 → {"pinned":{"ip","pinnedAt"}}；
 //	                             不是健康的候选 / 没有候选 / 没有这条链 400 + {"message"}
 //	DELETE /meowx/entries/pin?chainId=7[&source=…]   恢复跟随主控 → {"cleared":true|false}
-//	POST   /meowx/entries/probe  {"chainId":7,"source"?:…} 本机直连各健康候选的 TCP 建连耗时 → [{"ip","ms"}]（ms 缺 = 超时）
+//	POST   /meowx/entries/probe  {"chainId":7,"source"?:…} 本机直连各健康候选的 TCP 建连耗时 → [{"ip","ms","exitMs"}]
+//	                             （ms 缺 = 超时；exitMs = 主控测的到出口延迟，缺 = 不知道。链来自已登录的通道时顺带经加密 RPC
+//	                             拉一次 entry-state 换上最新值，拉不到用记录里的；最长约 5 秒）
+//	固定的入口自动回退时，PUT /meowx/realtime 配的 hook 也调一次：exec 末尾追加 "entry_pin_released" 与 JSON 正文
+//	（环境变量 MEOWX_EVENT=entry_pin_released、MEOWX_EVENT_JSON），url 收到同一份 JSON（kind = entry_pin_released），
+//	见 panelrt.PinReleasedPayload
 func meowxRealtimeRouter() http.Handler {
 	r := chi.NewRouter()
 	r.Get("/", func(w http.ResponseWriter, r *http.Request) {

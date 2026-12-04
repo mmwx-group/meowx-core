@@ -490,13 +490,14 @@ type ProbeTarget struct {
 }
 
 // ProbeTargets 链（source, chainID）每个健康候选的 ip:入口端口（端口 = 这条链记录的入口端口里的第一个；
-// 主控没给端口时取当前配置里用这个 server 的节点的端口）。没有候选 / 不知道端口回错误。
-func ProbeTargets(source string, chainID int64) ([]ProbeTarget, error) {
+// 主控没给端口时取当前配置里用这个 server 的节点的端口），另回解析出的主控（source 为空时按 chainID 找到的）。
+// 没有候选 / 不知道端口回错误。
+func ProbeTargets(source string, chainID int64) (string, []ProbeTarget, error) {
 	tbl.mu.Lock()
 	src, err := tbl.resolveSourceLocked(source, chainID)
 	if err != nil {
 		tbl.mu.Unlock()
-		return nil, err
+		return "", nil, err
 	}
 	list := tbl.chainEntriesLocked(src, chainID)
 	var port uint16
@@ -517,19 +518,34 @@ func ProbeTargets(source string, chainID int64) ([]ProbeTarget, error) {
 	}
 	tbl.mu.Unlock()
 	if len(ipsList) == 0 {
-		return nil, ErrNoCandidates
+		return src, nil, ErrNoCandidates
 	}
 	if port == 0 {
 		port = nodePortOf(keys)
 	}
 	if port == 0 {
-		return nil, errors.New("不知道这条链的入口端口")
+		return src, nil, errors.New("不知道这条链的入口端口")
 	}
 	out := make([]ProbeTarget, len(ipsList))
 	for i, ip := range ipsList {
 		out[i] = ProbeTarget{IP: ip, Port: port}
 	}
-	return out, nil
+	return src, out, nil
+}
+
+// ChainExitMs 链（source, chainID）各候选现在记着的到出口延迟（主控测的，毫秒）：IP 规范文本 → 毫秒；不知道的不在表里。
+func ChainExitMs(source string, chainID int64) map[string]int {
+	tbl.mu.Lock()
+	defer tbl.mu.Unlock()
+	out := map[string]int{}
+	for _, e := range tbl.chainEntriesLocked(source, chainID) {
+		for _, c := range e.candidates {
+			if _, ok := out[c.IP.String()]; !ok && c.ExitMs >= 0 {
+				out[c.IP.String()] = c.ExitMs
+			}
+		}
+	}
+	return out
 }
 
 // nodePortOf 当前配置里 server 是这些键之一的节点的端口（取第一个非 0 的）。

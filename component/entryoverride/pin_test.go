@@ -248,20 +248,23 @@ func TestViewOmitsPickFieldsForPlainUsers(t *testing.T) {
 func TestProbeTargets(t *testing.T) {
 	reset(t)
 	Apply(src, ScopeUser, OriginSnapshot, adminUpdate(100))
-	list, err := ProbeTargets("", 7)
-	if err != nil || len(list) != 3 || list[0].Port != 50520 || list[2].IP.String() != "198.51.100.7" {
-		t.Fatalf("targets = %+v %v", list, err)
+	source, list, err := ProbeTargets("", 7)
+	if err != nil || source != src || len(list) != 3 || list[0].Port != 50520 || list[2].IP.String() != "198.51.100.7" {
+		t.Fatalf("targets = %s %+v %v", source, list, err)
+	}
+	if m := ChainExitMs(src, 7); len(m) != 3 || m["198.51.100.7"] != 31 {
+		t.Fatalf("exit ms = %v", m)
 	}
 	// 主控没给端口：用当前配置里这个 server 的节点端口
 	u := adminUpdate(200)
 	u.Ports = Ports{}
 	Apply(src, ScopeUser, OriginPush, u)
 	SetServerSource(func() []Server { return []Server{{Host: pinKeyHost, Port: 443}} })
-	if list, err := ProbeTargets(src, 7); err != nil || list[0].Port != 443 {
+	if _, list, err := ProbeTargets(src, 7); err != nil || list[0].Port != 443 {
 		t.Fatalf("node port = %+v %v", list, err)
 	}
 	Apply(src, ScopeUser, OriginSnapshot, Update{Server: "plain.test", IPs: ips("192.0.2.1"), Rev: 1, ChainID: 9})
-	if _, err := ProbeTargets(src, 9); !errors.Is(err, ErrNoCandidates) {
+	if _, _, err := ProbeTargets(src, 9); !errors.Is(err, ErrNoCandidates) {
 		t.Fatalf("plain: %v", err)
 	}
 }

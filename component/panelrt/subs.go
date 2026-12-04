@@ -30,9 +30,11 @@ import (
 //   - 旧主控的 subscription_changed 不带 subs：通知键 ""（= 这个主控来的全部订阅），同样节流。
 type SubscriptionCallback func(base, key, rev string)
 
-// Hook 外壳给的订阅变更回调。
-//   - Exec：跑这个命令，参数末尾追加订阅键（"" = 全部）；另有环境变量 MEOWX_SUB_BASE / MEOWX_SUB_KEY / MEOWX_SUB_REV。
-//   - URL：POST JSON {"key","rev","base"}（本机的 agent，如飞牛的 http://127.0.0.1:7899/api/internal/subscription-changed）。
+// Hook 外壳给的回调（订阅变更，以及管理员固定的入口自动回退，见 deliverPinReleased）。
+//   - Exec：跑这个命令，参数末尾追加订阅键（"" = 全部）；另有环境变量 MEOWX_EVENT=subscription_changed、
+//     MEOWX_SUB_BASE / MEOWX_SUB_KEY / MEOWX_SUB_REV。
+//   - URL：POST JSON {"kind":"subscription_changed","key","rev","base"}（本机的 agent，如飞牛的
+//     http://127.0.0.1:7899/api/internal/subscription-changed）。kind 是 2026-12 加的，老 agent 不看它。
 type Hook struct {
 	Exec []string `json:"exec,omitempty"`
 	URL  string   `json:"url,omitempty"`
@@ -186,7 +188,7 @@ func runExecHook(args []string, base, key, rev string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, args[0], append(append([]string{}, args[1:]...), key)...)
-	cmd.Env = append(os.Environ(), "MEOWX_SUB_BASE="+base, "MEOWX_SUB_KEY="+key, "MEOWX_SUB_REV="+rev)
+	cmd.Env = append(os.Environ(), "MEOWX_EVENT="+eventSubscriptionChanged, "MEOWX_SUB_BASE="+base, "MEOWX_SUB_KEY="+key, "MEOWX_SUB_REV="+rev)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		log.Warnln("[MeowX] 订阅变更回调 %s 失败：%s %s", args[0], err, strings.TrimSpace(string(out)))
 	}
@@ -219,21 +221,84 @@ var hookClient = &http.Client{
 }
 
 func postHook(target, base, key, rev string) {
-	body, _ := json.Marshal(map[string]string{"key": key, "rev": rev, "base": base})
+	body, _ := json.Marshal(map[string]string{"kind": eventSubscriptionChanged, "key": key, "rev": rev, "base": base})
+	postHookBody(target, body, "订阅变更")
+}
+
+func postHookBody(target string, body []byte, what string) {
 	req, err := http.NewRequest(http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
-		log.Warnln("[MeowX] 订阅变更回调地址无效：%s", err)
+		log.Warnln("[MeowX] %s回调地址无效：%s", what, err)
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := hookClient.Do(req)
 	if err != nil {
-		log.Warnln("[MeowX] 订阅变更回调失败：%s", describeErr(err))
+		log.Warnln("[MeowX] %s回调失败：%s", what, describeErr(err))
 		return
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		log.Warnln("[MeowX] 订阅变更回调返回 HTTP %d", resp.StatusCode)
+		log.Warnln("[MeowX] %s回调返回 HTTP %d", what, resp.StatusCode)
+	}
+}
+
+// hook 里的事件名（exec 的 MEOWX_EVENT 环境变量、url 正文的 kind）
+const (
+	eventSubscriptionChanged = "subscription_changed"
+	eventEntryPinReleased    = "entry_pin_released"
+)
+
+// PinReleasedPayload 固定的入口自动回退时交给 hook 的正文（规格 miaomiaowuC Design/entry-pick.md §2，内容同桥接事件 entry_pin_released）。
+type PinReleasedPayload struct {
+	Kind      string   `json:"kind"`  // entry_pin_released
+	Panel     string   `json:"panel"` // 主控 base
+	ChainID   int64    `json:"chainId"`
+	IP        string   `json:"ip"`
+	Name      string   `json:"name,omitempty"`
+	Group     string   `json:"group,omitempty"`
+	Reason    string   `json:"reason"`    // unhealthy 主控判定异常 | removed 已移出入口组 | deleted 链已删除
+	Following []string `json:"following"` // 回退之后跟着的入口（名字或 IP）
+	IPs       []string `json:"ips"`       // following 对应的 IP
+	At        int64    `json:"at"`        // 毫秒
+}
+
+// deliverPinReleased 固定的入口自动回退了：配置了 hook 就调一次（不配照旧）。
+//   - Exec：参数末尾追加 "entry_pin_released" 与整份 JSON 正文（订阅变更追加的是订阅键，所以外壳按这个参数分开两种事件）；
+//     环境变量 MEOWX_EVENT=entry_pin_released、MEOWX_EVENT_JSON=<JSON 正文>。
+//   - URL：POST 同一份 JSON（kind = entry_pin_released，没有 key 字段）到同一个地址。
+//
+// 只有设过固定（PUT /meowx/entries/pin）才会有回退，老外壳从不设固定，所以不会收到它。
+func (n *subNotifier) deliverPinReleased(p PinReleasedPayload) {
+	n.mu.Lock()
+	hook := n.hook
+	n.mu.Unlock()
+	if hook == nil {
+		return
+	}
+	p.Kind = eventEntryPinReleased
+	if p.Following == nil {
+		p.Following = []string{}
+	}
+	if p.IPs == nil {
+		p.IPs = []string{}
+	}
+	body, _ := json.Marshal(p)
+	if len(hook.Exec) > 0 {
+		go runPinExecHook(hook.Exec, body)
+	}
+	if hook.URL != "" {
+		go postHookBody(hook.URL, body, "入口固定解除")
+	}
+}
+
+func runPinExecHook(args []string, body []byte) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, args[0], append(append([]string{}, args[1:]...), eventEntryPinReleased, string(body))...)
+	cmd.Env = append(os.Environ(), "MEOWX_EVENT="+eventEntryPinReleased, "MEOWX_EVENT_JSON="+string(body))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		log.Warnln("[MeowX] 入口固定解除回调 %s 失败：%s %s", args[0], err, strings.TrimSpace(string(out)))
 	}
 }
 

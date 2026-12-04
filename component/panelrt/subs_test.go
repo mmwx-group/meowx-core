@@ -22,7 +22,7 @@ func ips(list ...string) []netip.Addr {
 	return out
 }
 
-// 订阅变更 hook：exec 追加订阅键、环境变量带 rev；url 收到 {"key","rev","base"}；同一份订阅 30s 内的多次变更合成一次。
+// 订阅变更 hook：exec 追加订阅键、环境变量带 rev；url 收到 {"kind","key","rev","base"}；同一份订阅 30s 内的多次变更合成一次。
 func TestSubscriptionHooksAndThrottle(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("exec hook test uses /bin/sh")
@@ -93,7 +93,8 @@ func TestSubscriptionHooksAndThrottle(t *testing.T) {
 	}
 	waitFor(t, 3*time.Second, "url hook", func() bool { mu.Lock(); defer mu.Unlock(); return len(posted) == 3 })
 	mu.Lock()
-	if posted[1]["key"] != "pkg:12" || posted[1]["rev"] != "r3" || posted[1]["base"] != base || posted[2]["key"] != "" {
+	if posted[1]["key"] != "pkg:12" || posted[1]["rev"] != "r3" || posted[1]["base"] != base || posted[2]["key"] != "" ||
+		posted[1]["kind"] != "subscription_changed" {
 		t.Fatalf("posted = %+v", posted)
 	}
 	mu.Unlock()

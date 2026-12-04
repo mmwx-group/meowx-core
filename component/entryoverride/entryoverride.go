@@ -101,6 +101,11 @@ type Update struct {
 	Rev     int64
 	ChainID int64
 	Reason  string
+	// 管理员自选入口（规格 miaomiaowuC/Design/entry-pick.md §1）：入口组全部成员；nil = 没有这个字段（普通用户 / rt / 老主控）。
+	// 只发给管理员连接。Group / Strategy 只给界面显示。
+	Candidates []Candidate
+	Group      string
+	Strategy   string
 }
 
 // Result 应用一条 Update 的结果。
@@ -127,6 +132,11 @@ type View struct {
 	UpdatedAt   int64             `json:"updatedAt"`   // 本机换上这份集合的时间（毫秒）
 	ConfirmedAt int64             `json:"confirmedAt"` // 上次被主控确认的时间（毫秒）
 	Active      bool              `json:"active"`      // 当前配置里有节点的 server 等于这个键、端口也对得上（只有这时才会用它）
+	// 管理员自选入口（entry-pick.md）：入口组全部成员、组名、策略原文、本机固定；普通用户的记录没有这几个字段
+	Candidates []CandidateView `json:"candidates,omitempty"`
+	Group      string          `json:"group,omitempty"`
+	Strategy   string          `json:"strategy,omitempty"`
+	Pinned     *PinView        `json:"pinned,omitempty"`
 	// Nodes 当前配置里用到这条覆盖的节点名（server 规范化后等于键、端口在入口端口里），按名字排序；一个都没有时 []。
 	// 给只有节点名、拿不到 server / 端口的外壳（OpenWrt LuCI、飞牛网页）认是哪个节点；由 component/panelrt.Entries 填。
 	Nodes []string `json:"nodes"`
@@ -140,6 +150,9 @@ type entry struct {
 	ips         []netip.Addr // 空 = 撤销覆盖（只留着记 rev）
 	ports       Ports
 	names       map[netip.Addr]string // 入口服务器名称，只含 ips 里的 IP；nil = 没有
+	candidates  []Candidate           // 入口组全部成员（管理员连接才有）；nil = 没有
+	group       string
+	strategy    string
 	rev         int64
 	chainID     int64
 	source      string
@@ -154,10 +167,11 @@ type table struct {
 	entries map[string]*entry
 	byIP    map[netip.Addr][]string // 只含非空记录：IP → 用着它的键（不看端口）
 	path    string                  // 落盘路径；空 = 不落盘
+	pins    map[pinKey]*pin         // 本机固定（entry-pick.md §2），落盘在同目录 entry-pins.json
 }
 
 var (
-	tbl = &table{entries: map[string]*entry{}, byIP: map[netip.Addr][]string{}}
+	tbl = &table{entries: map[string]*entry{}, byIP: map[netip.Addr][]string{}, pins: map[pinKey]*pin{}}
 	// active 表里有非空记录：拨号器的热路径先看它，没有覆盖时一个锁都不碰
 	active atomic.Bool
 	// now 可在测试里换掉
@@ -257,6 +271,16 @@ func Lookup(host string, port uint16, family int) []netip.Addr {
 		tbl.mu.Unlock()
 		return nil
 	}
+	// 本机固定了这条链的某个入口、它还是健康的候选：只用它（entry-pick.md §2）；
+	// 固定的地址族不合这次要的（v4 键 / v6 键共用一条链）时照旧用主控的集合
+	if p := tbl.pinForLocked(e); p != nil && (family == 0 || family == 4 && p.ip.Is4() || family == 6 && p.ip.Is6()) {
+		pinned := p.ip
+		tbl.mu.Unlock()
+		if !isServerKey(key, Ports{}) {
+			return nil
+		}
+		return []netip.Addr{pinned}
+	}
 	ips := make([]netip.Addr, 0, len(e.ips))
 	for _, ip := range e.ips {
 		if family == 4 && !ip.Is4() || family == 6 && !ip.Is6() {
@@ -335,6 +359,10 @@ func apply(source, scope, origin string, list []Update, ready bool, asOf time.Ti
 	var changes []change
 	tbl.mu.Lock()
 	changes = append(changes, tbl.expireLocked(t)...)
+	// 记录过期了：它那条链的固定跟着清掉（不算回退、不提醒）
+	if tbl.dropOrphanPinsLocked() > 0 {
+		tbl.savePinsLocked()
+	}
 	listed := map[string]bool{}
 	for _, u := range list {
 		key := NormalizeKey(u.Server)
@@ -358,7 +386,9 @@ func apply(source, scope, origin string, list []Update, ready bool, asOf time.Ti
 			}
 			tbl.unindexLocked(e)
 			e.ips, e.ports, e.rev, e.chainID, e.source, e.updatedAt = ips, ports, u.Rev, u.ChainID, source, t
-			e.names = normalizeNames(u.Names, ips) // 新 rev 没带名称 = 清掉旧的
+			e.names = normalizeNames(u.Names, ips)           // 新 rev 没带名称 = 清掉旧的
+			e.candidates = normalizeCandidates(u.Candidates) // 同上：新 rev 没带候选 = 清掉
+			e.group, e.strategy = cleanLabel(u.Group), cleanLabel(u.Strategy)
 			tbl.indexLocked(e)
 			res.Applied = true
 			// 端口变了只有覆盖还在用时才值得记一行（撤销状态下端口用不上）
@@ -377,6 +407,11 @@ func apply(source, scope, origin string, list []Update, ready bool, asOf time.Ti
 			// 没带名称不动手上的（普通用户 / rt 凭证的通道收到的是不带名称的同一条）
 			if names := normalizeNames(u.Names, e.ips); names != nil && !sameNames(names, e.names) {
 				e.names = names
+			}
+			// 候选同理：主控只是某台入口的 healthy 变了时推同 rev 的消息（reason probe），换上候选、组名、策略
+			if u.Candidates != nil {
+				e.candidates = normalizeCandidates(u.Candidates)
+				e.group, e.strategy = cleanLabel(u.Group), cleanLabel(u.Strategy)
 			}
 		}
 		e.confirmedAt = t
@@ -404,6 +439,7 @@ func apply(source, scope, origin string, list []Update, ready bool, asOf time.Ti
 	}
 	tbl.refreshActiveLocked()
 	tbl.saveLocked()
+	releases := tbl.checkPinsLocked(t, origin)
 	tbl.mu.Unlock()
 
 	for _, c := range changes {
@@ -418,6 +454,7 @@ func apply(source, scope, origin string, list []Update, ready bool, asOf time.Ti
 			results[i].InConfig = isServerKey(results[i].Server, resultPorts[i])
 		}
 	}
+	emitPinReleases(releases)
 	return results
 }
 
@@ -437,7 +474,11 @@ func ClearSource(source string) int {
 	}
 	tbl.refreshActiveLocked()
 	tbl.saveLocked()
+	pins := tbl.clearPinsLocked(source)
 	tbl.mu.Unlock()
+	if pins > 0 {
+		log.Infoln("[Entry] 清掉本机固定的入口 %d 条", pins)
+	}
 	if n > 0 {
 		if source == "" {
 			log.Infoln("[Entry] 已清空入口覆盖表（%d 条），回到 DNS", n)
@@ -458,7 +499,11 @@ func List() []View {
 			continue
 		}
 		v := View{Nodes: []string{}, Server: e.server, Ports: portsJSON(e.ports), Names: namesJSON(e.names), Rev: e.rev, ChainID: e.chainID, Source: e.source,
-			UpdatedAt: e.updatedAt.UnixMilli(), ConfirmedAt: e.confirmedAt.UnixMilli()}
+			UpdatedAt: e.updatedAt.UnixMilli(), ConfirmedAt: e.confirmedAt.UnixMilli(),
+			Candidates: candidatesJSON(e.candidates), Group: e.group, Strategy: e.strategy}
+		if p := tbl.pins[pinKey{e.source, e.chainID}]; p != nil && e.chainID != 0 {
+			v.Pinned = &PinView{IP: p.ip.String(), PinnedAt: p.pinnedAt.UnixMilli()}
+		}
 		for _, ip := range e.ips {
 			v.IPs = append(v.IPs, ip.String())
 		}
@@ -485,6 +530,9 @@ type fileEntry struct {
 	Scopes      []string          `json:"scopes,omitempty"`
 	UpdatedAt   int64             `json:"updatedAt"`
 	ConfirmedAt int64             `json:"confirmedAt"`
+	Candidates  []CandidateView   `json:"candidates,omitempty"` // 管理员自选入口的候选；没有 = 没有（老落盘文件 / 普通用户）
+	Group       string            `json:"group,omitempty"`
+	Strategy    string            `json:"strategy,omitempty"`
 }
 
 type fileFormat struct {
@@ -502,6 +550,7 @@ func Load(path string) error {
 	tbl.path = path
 	tbl.entries = map[string]*entry{}
 	tbl.byIP = map[netip.Addr][]string{}
+	tbl.pins = map[pinKey]*pin{}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		tbl.refreshActiveLocked()
@@ -531,6 +580,8 @@ func Load(path string) error {
 		}
 		e.ips = normalizeIPs(e.ips)
 		e.names = normalizeNames(fe.Names, e.ips)
+		e.candidates = candidatesFromJSON(fe.Candidates)
+		e.group, e.strategy = cleanLabel(fe.Group), cleanLabel(fe.Strategy)
 		tbl.entries[key] = e
 		tbl.indexLocked(e)
 	}
@@ -538,6 +589,11 @@ func Load(path string) error {
 	tbl.refreshActiveLocked()
 	if len(expired) > 0 {
 		tbl.saveLocked()
+	}
+	// 本机固定跟着覆盖表读：链的记录都没了（过期）的固定一起丢掉
+	tbl.pins = readPins(pinsPath(path))
+	if tbl.dropOrphanPinsLocked() > 0 {
+		tbl.savePinsLocked()
 	}
 	n := 0
 	for _, e := range tbl.entries {
@@ -562,7 +618,8 @@ func (t *table) saveLocked() {
 	f := fileFormat{Version: 1, Entries: []fileEntry{}}
 	for _, e := range t.entries {
 		fe := fileEntry{Server: e.server, IPs: []string{}, Ports: portsJSON(e.ports), Names: namesJSON(e.names), Rev: e.rev, ChainID: e.chainID, Source: e.source,
-			Scopes: e.scopes, UpdatedAt: e.updatedAt.UnixMilli(), ConfirmedAt: e.confirmedAt.UnixMilli()}
+			Scopes: e.scopes, UpdatedAt: e.updatedAt.UnixMilli(), ConfirmedAt: e.confirmedAt.UnixMilli(),
+			Candidates: candidatesJSON(e.candidates), Group: e.group, Strategy: e.strategy}
 		for _, ip := range e.ips {
 			fe.IPs = append(fe.IPs, ip.String())
 		}

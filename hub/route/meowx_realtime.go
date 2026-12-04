@@ -1,7 +1,10 @@
 package route
 
 import (
+	"encoding/json"
 	"io"
+	"strconv"
+	"strings"
 
 	"github.com/metacubex/mihomo/component/panelrt"
 
@@ -21,7 +24,13 @@ import (
 //	GET    /meowx/entries    当前入口覆盖表 {"entries":[…]}（entryoverride.View；"ports" 没有 = 主控没给、只比 server，[] = 不匹配任何节点；
 //	                         "names" = 入口服务器名称 IP → 名字，只有管理员账号的连接才有，一个都没有时不出这个字段；
 //	                         "nodes" = 当前配置里用到这条覆盖的节点名，一个都没有时 []）
+//	                         管理员连接的记录另带（miaomiaowuC/Design/entry-pick.md §5）："candidates" = 入口组全部成员
+//	                         [{"ip","name"?,"healthy","exitMs"?}]、"group"、"strategy"、"pinned" = 本机固定 {"ip","pinnedAt"}（没固定不出）
 //	DELETE /meowx/entries    清掉入口覆盖（?source=<主控地址> 只清那个主控的；退出登录、删掉那个主控的全部订阅时用）
+//	PUT    /meowx/entries/pin    {"chainId":7,"ip":"…","source"?:"<主控地址>"} 本机固定到这个入口 → {"pinned":{"ip","pinnedAt"}}；
+//	                             不是健康的候选 / 没有候选 / 没有这条链 400 + {"message"}
+//	DELETE /meowx/entries/pin?chainId=7[&source=…]   恢复跟随主控 → {"cleared":true|false}
+//	POST   /meowx/entries/probe  {"chainId":7,"source"?:…} 本机直连各健康候选的 TCP 建连耗时 → [{"ip","ms"}]（ms 缺 = 超时）
 func meowxRealtimeRouter() http.Handler {
 	r := chi.NewRouter()
 	r.Get("/", func(w http.ResponseWriter, r *http.Request) {
@@ -57,5 +66,59 @@ func meowxEntriesRouter() http.Handler {
 		n := panelrt.ClearEntries(r.URL.Query().Get("source"))
 		render.JSON(w, r, render.M{"cleared": n})
 	})
+	r.Put("/pin", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ChainID int64  `json:"chainId"`
+			IP      string `json:"ip"`
+			Source  string `json:"source"`
+		}
+		if err := decodeEntryBody(r, &body); err != nil || body.ChainID == 0 || strings.TrimSpace(body.IP) == "" {
+			render.Status(r, http.StatusBadRequest)
+			render.JSON(w, r, newError("要写 chainId 与 ip"))
+			return
+		}
+		pin, err := panelrt.SetEntryPin(body.Source, body.ChainID, body.IP)
+		if err != nil {
+			render.Status(r, http.StatusBadRequest)
+			render.JSON(w, r, newError(err.Error()))
+			return
+		}
+		render.JSON(w, r, render.M{"pinned": pin})
+	})
+	r.Delete("/pin", func(w http.ResponseWriter, r *http.Request) {
+		chainID, err := strconv.ParseInt(r.URL.Query().Get("chainId"), 10, 64)
+		if err != nil || chainID == 0 {
+			render.Status(r, http.StatusBadRequest)
+			render.JSON(w, r, newError("要写 chainId"))
+			return
+		}
+		render.JSON(w, r, render.M{"cleared": panelrt.ClearEntryPin(r.URL.Query().Get("source"), chainID)})
+	})
+	r.Post("/probe", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ChainID int64  `json:"chainId"`
+			Source  string `json:"source"`
+		}
+		if err := decodeEntryBody(r, &body); err != nil || body.ChainID == 0 {
+			render.Status(r, http.StatusBadRequest)
+			render.JSON(w, r, newError("要写 chainId"))
+			return
+		}
+		results, err := panelrt.ProbeEntries(r.Context(), body.Source, body.ChainID)
+		if err != nil {
+			render.Status(r, http.StatusBadRequest)
+			render.JSON(w, r, newError(err.Error()))
+			return
+		}
+		render.JSON(w, r, results)
+	})
 	return r
+}
+
+func decodeEntryBody(r *http.Request, v any) error {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(body, v)
 }

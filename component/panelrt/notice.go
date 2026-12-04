@@ -15,7 +15,11 @@ import (
 //
 // 订阅变更不走这里：外壳重拉之后内容真换了才通知，见 SetSubscriptionCallback。
 
-// NoticeEvent 交给外壳的一条通知素材。Kind = "entry" | "text"。
+// NoticeEvent 交给外壳的一条通知素材。Kind = "entry" | "text" | "entry_pin_released"。
+//
+// entry_pin_released（entry-pick.md §2 自动回退）：本机固定的入口不可用了，已回到跟随主控。不是系统通知：外壳在 App 内提示。
+// 用到 Base、ChainID、IP、Name、Group、Cause（unhealthy | removed | deleted）、Following（现在跟着的入口：名字或 IP）、
+// IPs（Following 对应的 IP）、At（毫秒）。
 type NoticeEvent struct {
 	Kind string `json:"kind"`
 	Base string `json:"base"` // 来自哪个主控
@@ -28,6 +32,15 @@ type NoticeEvent struct {
 	IPsChanged   bool              `json:"ipsChanged"`
 	PortsChanged bool              `json:"portsChanged"`
 	InConfig     bool              `json:"inConfig"`
+
+	// Kind = "entry_pin_released"
+	ChainID   int64    `json:"chainId,omitempty"`
+	IP        string   `json:"ip,omitempty"`
+	Name      string   `json:"name,omitempty"`
+	Group     string   `json:"group,omitempty"`
+	Cause     string   `json:"cause,omitempty"`
+	Following []string `json:"following,omitempty"`
+	At        int64    `json:"at,omitempty"`
 
 	// Kind = "text"
 	Type  string `json:"type,omitempty"` // 消息原来的 type

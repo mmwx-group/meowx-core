@@ -22,9 +22,13 @@ type message struct {
 	Reason     string             `json:"reason"`
 	Ports      *[]json.RawMessage `json:"ports"` // 入口端口；没有这个字段（老主控）= 只比 server，[] = 不匹配任何节点
 	Names      json.RawMessage    `json:"names"` // 入口服务器名称（IP → 名字）；收原样，形状不对只丢这个字段（parseNames）
-	Ready      *bool              `json:"ready"`
-	Entries    []snapshotEntry    `json:"entries"`
-	Subs       *[]rawSubRev       `json:"subs"` // 没有这个字段（旧主控）= 这个主控来的全部订阅
+	// 管理员自选入口（entry-pick.md §1）：入口组全部成员、组名、策略；只有管理员连接才有。收原样，形状不对只丢这个字段
+	Candidates json.RawMessage `json:"candidates"`
+	Group      json.RawMessage `json:"group"`
+	Strategy   json.RawMessage `json:"strategy"`
+	Ready      *bool           `json:"ready"`
+	Entries    []snapshotEntry `json:"entries"`
+	Subs       *[]rawSubRev    `json:"subs"` // 没有这个字段（旧主控）= 这个主控来的全部订阅
 	// 主控直接给了标题的消息（任何不认识的 type，规格 miaomiaowuC Design/panel-notices.md）；收原样，不是字符串只当没有
 	Title json.RawMessage `json:"title"`
 	Body  json.RawMessage `json:"body"`
@@ -46,6 +50,10 @@ type snapshotEntry struct {
 	Rev     json.RawMessage    `json:"rev"`
 	Ports   *[]json.RawMessage `json:"ports"` // 同 message.Ports
 	Names   json.RawMessage    `json:"names"` // 同 message.Names
+	// 同 message.Candidates / Group / Strategy
+	Candidates json.RawMessage `json:"candidates"`
+	Group      json.RawMessage `json:"group"`
+	Strategy   json.RawMessage `json:"strategy"`
 }
 
 type rawSubRev struct {
@@ -139,6 +147,36 @@ func parseNames(raw json.RawMessage) map[string]string {
 	return out
 }
 
+// parseCandidates 入口组全部成员（entry-pick.md §1）：数组，每项 {ip, name?, healthy, exitMs?}。
+// 不是数组回 nil（只丢这个字段）；ip 不合法的那一项跳过；healthy 不是 true 的都算不健康；exitMs 不是非负数 = 不知道。
+func parseCandidates(raw json.RawMessage) []entryoverride.Candidate {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '[' {
+		return nil
+	}
+	var list []map[string]json.RawMessage
+	if json.Unmarshal(raw, &list) != nil {
+		return nil
+	}
+	out := make([]entryoverride.Candidate, 0, len(list))
+	for _, item := range list {
+		ips := parseIPs([]string{textOf(item["ip"])})
+		if len(ips) == 0 {
+			continue
+		}
+		c := entryoverride.Candidate{IP: ips[0], Name: textOf(item["name"]), ExitMs: -1}
+		_ = json.Unmarshal(item["healthy"], &c.Healthy)
+		if n, ok := parseInt64(item["exitMs"]); ok && n >= 0 && n < 1<<31 {
+			c.ExitMs = int(n)
+		}
+		out = append(out, c)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // ack 回执（规格 §2.5）：应用完一个键的变更后发 {"type":"entry_ack","chainId","rev"}。
 type ack struct {
 	ChainID int64
@@ -160,7 +198,8 @@ func (c *channel) handleMessage(m *message, origin string, received time.Time) [
 		chainID, _ := parseInt64(m.ChainID)
 		ips, names := parseIPs(m.HealthyIPs), parseNames(m.Names)
 		res := entryoverride.Apply(c.cfg.Base, c.scope, origin, entryoverride.Update{
-			Server: m.Domain, IPs: ips, Ports: parsePorts(m.Ports), Names: names, Rev: rev, ChainID: chainID, Reason: m.Reason})
+			Server: m.Domain, IPs: ips, Ports: parsePorts(m.Ports), Names: names, Rev: rev, ChainID: chainID, Reason: m.Reason,
+			Candidates: parseCandidates(m.Candidates), Group: textOf(m.Group), Strategy: textOf(m.Strategy)})
 		// 推送来的、刚换上的才交给外壳通知（拉取来的、rev 不比手上大的不是刚发生的事）
 		if origin == entryoverride.OriginPush && res.Applied {
 			ev := NoticeEvent{Kind: "entry", Base: c.cfg.Base, Server: res.Server, IPs: make([]string, 0, len(ips)),
@@ -175,8 +214,9 @@ func (c *channel) handleMessage(m *message, origin string, received time.Time) [
 			}
 			emitNotice(ev)
 		}
-		// 推送的决定本机已经在用了（刚换上，或者之前就收到过）才回执；旧主控不带 rev，不回
-		if hasRev && res.Server != "" && res.Rev >= rev {
+		// 推送的决定本机已经在用了（刚换上，或者之前就收到过）才回执；旧主控不带 rev，不回。
+		// 同 rev 补字段的（reason probe：只是某台入口的 healthy 变了，entry-pick.md §1）不回执
+		if hasRev && res.Server != "" && res.Rev >= rev && !(m.Reason == "probe" && !res.Applied) {
 			return []ack{{ChainID: chainID, Rev: rev}}
 		}
 	case "entry_snapshot":
@@ -219,7 +259,8 @@ func (c *channel) applySnapshot(ready bool, entries []snapshotEntry, origin stri
 		}
 		chainID, _ := parseInt64(e.ChainID)
 		list = append(list, entryoverride.Update{Server: e.Server, IPs: parseIPs(e.IPs), Ports: parsePorts(e.Ports),
-			Names: parseNames(e.Names), Rev: rev, ChainID: chainID})
+			Names: parseNames(e.Names), Rev: rev, ChainID: chainID,
+			Candidates: parseCandidates(e.Candidates), Group: textOf(e.Group), Strategy: textOf(e.Strategy)})
 	}
 	results := entryoverride.ApplySnapshot(c.cfg.Base, c.scope, origin, ready, asOf, list)
 	var acks []ack

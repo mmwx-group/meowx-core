@@ -264,8 +264,13 @@ func (t *table) checkPinsLocked(at time.Time, _ string) []PinRelease {
 		}
 		r.Following, r.FollowIPs = t.followingLocked(p.source, p.chainID)
 		out = append(out, r)
-		log.Warnln("[Entry] chain %d：固定的入口 %s 不可用（%s），回到跟随主控（%s）",
-			p.chainID, ipLabel(r.Name, p.ip), causeText(cause), followText(r.Following))
+		// 名字带全角括号时后面不空格（规格 §4：「深圳入口 C（198.51.100.7）不可用」），只有 IP 时空一格
+		label := ipLabel(r.Name, p.ip)
+		if r.Name == "" {
+			label += " "
+		}
+		log.Warnln("[Entry] chain %d：固定的入口 %s不可用（%s），回到跟随主控（%s）",
+			p.chainID, label, causeText(cause), followText(r.Following))
 	}
 	if len(out) > 0 {
 		t.savePinsLocked()

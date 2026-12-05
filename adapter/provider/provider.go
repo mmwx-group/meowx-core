@@ -11,6 +11,7 @@ import (
 
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/common/convert"
+	"github.com/metacubex/mihomo/common/structure"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/yaml"
 	"github.com/metacubex/mihomo/component/age"
@@ -341,6 +342,40 @@ func (cp *CompatibleProvider) Close() error {
 }
 
 func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilter string, excludeType string, dialerProxy string, override overrideSchema, ageSecretKey string) (resource.Parser[[]C.Proxy], error) {
+	return proxiesParser(pdName, tunnel, filter, excludeFilter, excludeType, dialerProxy, override, ageSecretKey, nil)
+}
+
+type CatalogNode struct {
+	Original string         `json:"original"`
+	Config   map[string]any `json:"config"`
+}
+
+// CatalogMappings uses the same decoder, filters and provider overrides as the live provider.
+func CatalogMappings(name string, mapping map[string]any, buf []byte) ([]CatalogNode, error) {
+	var schema proxyProviderSchema
+	decoder := structure.NewDecoder(structure.Option{TagName: "provider", WeaklyTypedInput: true})
+	if err := decoder.Decode(mapping, &schema); err != nil {
+		return nil, err
+	}
+	if buf == nil {
+		var err error
+		buf, err = yaml.Marshal(ProxySchema{Proxies: schema.Payload})
+		if err != nil {
+			return nil, err
+		}
+	}
+	nodes := []CatalogNode{}
+	parser, err := proxiesParser(name, nil, schema.Filter, schema.ExcludeFilter, schema.ExcludeType, schema.DialerProxy, schema.Override, schema.AgeSecretKey, func(original string, config map[string]any) {
+		nodes = append(nodes, CatalogNode{original, config})
+	})
+	if err != nil {
+		return nil, err
+	}
+	_, err = parser(buf)
+	return nodes, err
+}
+
+func proxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilter string, excludeType string, dialerProxy string, override overrideSchema, ageSecretKey string, collect func(string, map[string]any)) (resource.Parser[[]C.Proxy], error) {
 	var excludeTypeArray []string
 	if excludeType != "" {
 		excludeTypeArray = strings.Split(excludeType, "|")
@@ -446,17 +481,29 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 					return nil, fmt.Errorf("proxy %d override error: %w", idx, err)
 				}
 
+				// Keep the source identity when a provider renames or filters its members.
+				if via, ok := override.LocalDialers[name]; ok {
+					if via == "" {
+						delete(mapping, "dialer-proxy")
+					} else {
+						mapping["dialer-proxy"] = via
+					}
+				}
+				proxiesSet[name] = struct{}{}
+				if collect != nil {
+					collect(name, mapping)
+					continue
+				}
 				proxy, err := adapter.ParseProxy(mapping, adapter.WithTunnelForAPI(tunnel), adapter.WithProviderName(pdName))
 				if err != nil {
 					return nil, fmt.Errorf("proxy %d error: %w", idx, err)
 				}
 
-				proxiesSet[name] = struct{}{}
 				proxies = append(proxies, proxy)
 			}
 		}
 
-		if len(proxies) == 0 {
+		if len(proxiesSet) == 0 {
 			if len(filter) > 0 {
 				return nil, errors.New("doesn't match any proxy, please check your filter")
 			}

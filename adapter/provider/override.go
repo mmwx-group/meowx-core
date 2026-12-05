@@ -8,18 +8,19 @@ import (
 )
 
 type overrideSchema struct {
-	TFO            *bool   `provider:"tfo,omitempty"`
-	MPTcp          *bool   `provider:"mptcp,omitempty"`
-	UDP            *bool   `provider:"udp,omitempty"`
-	UDPOverTCP     *bool   `provider:"udp-over-tcp,omitempty"`
-	Up             *string `provider:"up,omitempty"`
-	Down           *string `provider:"down,omitempty"`
-	DialerProxy    *string `provider:"dialer-proxy,omitempty"`
-	SkipCertVerify *bool   `provider:"skip-cert-verify,omitempty"`
-	NameCertVerify *string `provider:"name-cert-verify,omitempty"`
-	Interface      *string `provider:"interface-name,omitempty"`
-	RoutingMark    *int    `provider:"routing-mark,omitempty"`
-	IPVersion      *string `provider:"ip-version,omitempty"`
+	LocalDialers   map[string]string `provider:"x-meowx-dialers,omitempty"`
+	TFO            *bool             `provider:"tfo,omitempty"`
+	MPTcp          *bool             `provider:"mptcp,omitempty"`
+	UDP            *bool             `provider:"udp,omitempty"`
+	UDPOverTCP     *bool             `provider:"udp-over-tcp,omitempty"`
+	Up             *string           `provider:"up,omitempty"`
+	Down           *string           `provider:"down,omitempty"`
+	DialerProxy    *string           `provider:"dialer-proxy,omitempty"`
+	SkipCertVerify *bool             `provider:"skip-cert-verify,omitempty"`
+	NameCertVerify *string           `provider:"name-cert-verify,omitempty"`
+	Interface      *string           `provider:"interface-name,omitempty"`
+	RoutingMark    *int              `provider:"routing-mark,omitempty"`
+	IPVersion      *string           `provider:"ip-version,omitempty"`
 
 	AdditionalPrefix *string                   `provider:"additional-prefix,omitempty"`
 	AdditionalSuffix *string                   `provider:"additional-suffix,omitempty"`

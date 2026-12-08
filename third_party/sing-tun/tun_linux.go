@@ -273,7 +273,7 @@ func init() {
 }
 
 func open(name string, vnetHdr bool) (int, error) {
-	fd, err := unix.Open(controlPath, unix.O_RDWR, 0)
+	fd, err := unix.Open(controlPath, unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, err
 	}

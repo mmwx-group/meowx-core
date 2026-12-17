@@ -271,6 +271,11 @@ func TestPo0V2Judge(t *testing.T) {
 	if r := judgePo0V2Response(403, []byte(`{"currentIp":"1.2.3.4"}`), slot); r.CurrentIP != "1.2.3.4" {
 		t.Errorf("%+v", r)
 	}
+	// 真实的成功应答（2026-12-16 实测的形状，地址与 token 是假的）：currentIp 自带 /24
+	r = judgePo0V2Response(200, []byte(`{"enabled":true,"whitelist":[{"ip":"198.51.100.0/24","slot":0},{"ip":"203.0.113.0/24","slot":null}],"limit":5,"currentIp":"203.0.113.0/24","tokenAvailable":true,"token":"pgnfw_FAKEtoken00001234"}`), nil)
+	if po0ResultText(r) != "已加白 · 2/5" || r.CurrentIP != "203.0.113.0/24" {
+		t.Errorf("%+v", r)
+	}
 	// 文字：v2 有 message 就用它，v1 照旧
 	if got := po0ResultText(judgePo0V2Response(401, []byte(`{}`), nil)); got != "token 或 serviceId 不对" {
 		t.Error(got)
@@ -397,10 +402,13 @@ func TestPo0V2Report(t *testing.T) {
 			t.Errorf("请求 %d = %+v", i, got[i])
 		}
 	}
-	for _, want := range []string{"po0 加白 华东：成功（IPv4）", "po0 加白 华东 的应答：{\"code\":200", "po0 加白 serviceId 99 pgnfw_••••1111@0：成功（IPv4）"} {
+	for _, want := range []string{"po0 加白 华东：成功（IPv4）", "po0 加白 serviceId 99 pgnfw_••••1111@0：成功（IPv4）"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("日志里没有 %q：\n%s", want, text)
 		}
+	}
+	if strings.Contains(text, "的应答") {
+		t.Errorf("应答原文里有 token，不该进日志：\n%s", text)
 	}
 
 	// 已经收到应答的失败：每台只来一次，不重试、不跟跳转、不换 v1

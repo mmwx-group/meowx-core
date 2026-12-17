@@ -652,10 +652,7 @@ func reportTargetResult(kind, target string, po0 bool) ([]map[string]any, *po0Re
 		var err error
 		if v2 {
 			res["service_id"] = po0ServiceIDFromURL(target)
-			if status, body, err = reportPo0V2(target); err == nil && status == http.StatusOK {
-				// v2 成功时的应答还没实测过：记一行应答开头（脱敏），格式确认后去掉
-				res["head"] = ggySnippet([]byte(redactPo0Tokens(string(body))))
-			}
+			status, body, err = reportPo0V2(target) // 成功应答里回显完整 token，原文不进日志
 		} else {
 			status, body, err = reportOnce(target, family, po0)
 		}

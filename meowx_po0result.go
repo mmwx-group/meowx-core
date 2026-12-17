@@ -159,14 +159,11 @@ func po0ParseWhitelist(v any) []po0Entry {
 // 403：带槽位 = 槽位冲突，不带 = token 无效。其它状态码 / 正文为空或不是 JSON 对象：失败
 func judgePo0Response(status int, body []byte, slot *int) po0Result {
 	res := po0Result{Slot: slot}
-	var obj map[string]any
-	isObject := json.Unmarshal(body, &obj) == nil && obj != nil
+	obj := po0JSONObject(body)
 	switch status {
 	case http.StatusOK:
 	case http.StatusForbidden:
-		if isObject {
-			res.CurrentIP, _ = obj["currentIp"].(string)
-		}
+		res.CurrentIP, _ = obj["currentIp"].(string)
 		if slot != nil {
 			res.Kind = po0KindSlotConflict
 			res.Message = "本机 IP 已在这台 po0 的其它槽位，先到 po0 面板删除旧槽位"
@@ -181,10 +178,25 @@ func judgePo0Response(status int, body []byte, slot *int) po0Result {
 		res.Kind, res.Message = po0KindFailed, fmt.Sprintf("HTTP %d", status)
 		return res
 	}
-	if !isObject {
+	if obj == nil {
 		res.Kind, res.Message = po0KindFailed, "应答无法解析"
 		return res
 	}
+	return judgePo0Object(obj, slot)
+}
+
+// 正文的 JSON 对象；为空、不是 JSON、不是对象返回 nil
+func po0JSONObject(body []byte) map[string]any {
+	var obj map[string]any
+	if json.Unmarshal(body, &obj) != nil {
+		return nil
+	}
+	return obj
+}
+
+// 200 的应答对象 → 结果（v1 与 v2 共用）
+func judgePo0Object(obj map[string]any, slot *int) po0Result {
+	res := po0Result{Slot: slot}
 	enabled := true
 	if b, ok := obj["enabled"].(bool); ok {
 		enabled = b
@@ -266,6 +278,9 @@ func po0ResultText(r po0Result) string {
 	case po0KindSlotConflict:
 		return "槽位冲突：本机 IP 已在这台 po0 的其它槽位，先到 po0 面板删除旧槽位"
 	case po0KindInvalidToken:
+		if r.Message != "" { // v2：token 或 serviceId 不对
+			return r.Message
+		}
 		return "token 无效"
 	}
 	msg := r.Message

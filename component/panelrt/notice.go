@@ -15,7 +15,9 @@ import (
 //
 // 订阅变更不走这里：外壳重拉之后内容真换了才通知，见 SetSubscriptionCallback。
 
-// NoticeEvent 交给外壳的一条通知素材。Kind = "entry" | "text" | "entry_pin_released"。
+// NoticeEvent 交给外壳的一条通知素材。Kind = "entry" | "text" | "entry_pin_released" | "po0_changed"。
+//
+// po0_changed（po0-v2-clients.md §5）：主控的 po0 加白配置可能变了，外壳该重拉列表。不是系统通知；只用到 Base，在单独的协程里调。
 //
 // entry_pin_released（entry-pick.md §2 自动回退）：本机固定的入口不可用了，已回到跟随主控。不是系统通知：外壳在 App 内提示。
 // 用到 Base、ChainID、IP、Name、Group、Cause（unhealthy | removed | deleted）、Following（现在跟着的入口：名字或 IP）、

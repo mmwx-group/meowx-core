@@ -178,8 +178,8 @@ func ggySnippet(body []byte) string {
 // 必须直连（GGY 按来源 IP 加白，走代理会把节点的 IP 加进去）：与 po0 同一套——panelMain 一开始已把进程挪进 meowx 服务的
 // cgroup（透明代理放行），panelDial 直接问公共 DNS。只走 IPv4：www.guguyun.com 只有 A 记录，节点也基本按 IPv4 连，
 // 以后它加了 AAAA 也别让路由器的 IPv6 出口顶替 IPv4 去加白。GET、不带 body，头只要 Host / Accept / Connection: close，10 秒超时
-func reportGGY(token string) ggyOutcome {
-	client := &http.Client{
+func ggyHTTPClient() *http.Client {
+	return &http.Client{
 		Timeout: 10 * time.Second,
 		Transport: &http.Transport{
 			Proxy: nil,
@@ -192,14 +192,22 @@ func reportGGY(token string) ggyOutcome {
 			DisableCompression:  true, // 不加 Accept-Encoding
 		},
 	}
-	req, err := http.NewRequest(http.MethodGet, ggyReportURL(token), nil)
+}
+
+// 同一条请求也给 po0 v2 用（reportPo0V2）
+func ggyGet(client *http.Client, target string) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodGet, target, nil)
 	if err != nil {
-		return ggyOutcome{Reason: ggyRedact(err.Error(), token)}
+		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "") // 空值 = 不发 User-Agent
 	req.Close = true                 // Connection: close
-	resp, err := client.Do(req)
+	return client.Do(req)
+}
+
+func reportGGY(token string) ggyOutcome {
+	resp, err := ggyGet(ggyHTTPClient(), ggyReportURL(token))
 	if err != nil {
 		// url.Error 的文字里带整条地址（含 token），只留底下的原因
 		var uerr *url.Error

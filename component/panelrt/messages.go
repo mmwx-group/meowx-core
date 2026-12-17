@@ -225,8 +225,12 @@ func (c *channel) handleMessage(m *message, origin string, received time.Time) [
 			origin = entryoverride.OriginSnapshot
 		}
 		return c.applySnapshot(m.Ready != nil && *m.Ready, m.Entries, origin, received)
+	case "po0_changed":
+		c.noteEvent(m.Type)
+		c.po0Changed()
 	case "subscription_changed":
 		c.noteEvent(m.Type)
+		c.po0Changed()
 		if m.Subs == nil {
 			subs.changed(c.cfg.Base, "", parseString(m.Rev))
 			return nil

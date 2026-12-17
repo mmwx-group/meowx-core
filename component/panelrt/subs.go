@@ -30,7 +30,7 @@ import (
 //   - 旧主控的 subscription_changed 不带 subs：通知键 ""（= 这个主控来的全部订阅），同样节流。
 type SubscriptionCallback func(base, key, rev string)
 
-// Hook 外壳给的回调（订阅变更，以及管理员固定的入口自动回退，见 deliverPinReleased）。
+// Hook 外壳给的回调（订阅变更，以及管理员固定的入口自动回退，见 deliverPinReleased；po0 配置变更，见 po0Notifier）。
 //   - Exec：跑这个命令，参数末尾追加订阅键（"" = 全部）；另有环境变量 MEOWX_EVENT=subscription_changed、
 //     MEOWX_SUB_BASE / MEOWX_SUB_KEY / MEOWX_SUB_REV。
 //   - URL：POST JSON {"kind":"subscription_changed","key","rev","base"}（本机的 agent，如飞牛的
@@ -247,6 +247,7 @@ func postHookBody(target string, body []byte, what string) {
 const (
 	eventSubscriptionChanged = "subscription_changed"
 	eventEntryPinReleased    = "entry_pin_released"
+	eventPo0Changed          = "po0_changed"
 )
 
 // PinReleasedPayload 固定的入口自动回退时交给 hook 的正文（规格 miaomiaowuC Design/entry-pick.md §2，内容同桥接事件 entry_pin_released）。

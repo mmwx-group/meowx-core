@@ -220,7 +220,7 @@ func (c *channel) connectOnce() (handshook bool, lived time.Duration, err error)
 	if err := conn.writeBinary(sess.ClientHello()); err != nil {
 		return false, 0, err
 	}
-	auth := map[string]any{"ts": time.Now().Unix(), "nonce": newNonce(), "caps": []string{"entry_v2", "sub_v2", "ack"}}
+	auth := map[string]any{"ts": time.Now().Unix(), "nonce": newNonce(), "caps": []string{"entry_v2", "sub_v2", "ack", "po0_v2"}}
 	c.cfg.authFields(auth)
 	plain, _ := json.Marshal(auth)
 	if err := conn.writeBinary(sess.Seal(plain)); err != nil {

@@ -36,6 +36,8 @@ import (
 //	固定的入口自动回退时，PUT /meowx/realtime 配的 hook 也调一次：exec 末尾追加 "entry_pin_released" 与 JSON 正文
 //	（环境变量 MEOWX_EVENT=entry_pin_released、MEOWX_EVENT_JSON），url 收到同一份 JSON（kind = entry_pin_released），
 //	见 panelrt.PinReleasedPayload
+//	主控的 po0 加白配置可能变了时同一个 hook 再调：exec 末尾追加 "po0_changed"（环境变量 MEOWX_EVENT=po0_changed），
+//	url 收到 {"kind":"po0_changed","base"}；30 秒内至多一次，外壳据此重拉 panel po0 fetch
 func meowxRealtimeRouter() http.Handler {
 	r := chi.NewRouter()
 	r.Get("/", func(w http.ResponseWriter, r *http.Request) {

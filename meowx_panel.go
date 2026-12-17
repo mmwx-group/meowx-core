@@ -5,9 +5,12 @@ package main
 //
 //	meowx-core panel login 'miaomiaowu://login?host=…&code=…'
 //	meowx-core panel status | profile | subscriptions | firewall | report | logout
-//	meowx-core panel po0 status | enable | disable | fetch | add <地址> <token> [备注] | note <序号> [备注] | remove <序号>
-//	                                                       （结果与备注见 meowx_po0result.go）
-//	meowx-core panel po0 panel-set <键> [address=…] [token=…] [slot=…] [enabled=1|0] | panel-reset <键>
+//	meowx-core panel po0 status | enable | disable | fetch | add <地址> <token> [备注] | add-v2 <serviceId> <token> [备注] |
+//	                     note <序号> [备注] | remove <序号>
+//	                                                       （结果与备注见 meowx_po0result.go；v2 见 meowx_po0v2.go。add 的地址也认
+//	                                                       整条 v1 / v2 上报链接，这时 token 留空。fetch 之后上报地址变没变看
+//	                                                       po0.json 的 report_urls）
+//	meowx-core panel po0 panel-set <键> [version=v1|v2] [address=…] [service_id=…] [token=…] [slot=…] [enabled=1|0] | panel-reset <键>
 //	                                                       （主控下发的 po0 在本机修改，见 meowx_po0override.go）
 //	meowx-core panel ggy status | enable | disable | add <token 或分享链接> [备注] | note <序号> [备注] | remove <序号> | report（meowx_ggy.go）
 //	meowx-core panel akile status | enable | disable | setkey … | clearkey | nodes … | rules … | add … | remove … | report [--timer]
@@ -547,7 +550,7 @@ func panelFirewall() (any, error) {
 
 // 上报客户端 IP 白名单：主控 report_url（登录了才有）+ 开着 po0 时的各台 po0（主控下发的 + 自己添加的）。
 // IPv4 / IPv6 各报一次（同客户端：白名单一开，没列进名单的 v6 源同样被拦；只有 v4 的网络里 v6 那发失败不算错）。
-// po0 用自签证书，只对它跳过证书校验，且要带 Content-Type: application/json；403 = token 无效。
+// po0 用自签证书，只对它跳过证书校验，且要带 Content-Type: application/json；403 = token 无效（这是 v1；v2 见 meowx_po0v2.go）。
 // 最后是开着 GGY 加白时的各个 token（与主控账户无关、没登录也报；只走 IPv4、照常校验证书，见 meowx_ggy.go）。
 func panelReport() (any, error) {
 	var results []map[string]any
@@ -562,10 +565,16 @@ func panelReport() (any, error) {
 			_, _ = po0Fetch(st, po)
 		}
 		urls := po.reportURLs()
+		names := po.reportNames()
 		saved := loadPo0Results()
 		now := time.Now().Unix()
 		for _, u := range urls {
 			out, r := reportTargetResult("po0", u, true)
+			if name := names[u]; name != "" && po0IsV2URL(u) {
+				for _, o := range out {
+					o["name"] = name // v2 的主机全都一样，日志按名字分
+				}
+			}
 			key := po0ResultKey(u)
 			if prev, ok := saved[key]; po0KeepOnRateLimit(r, prev, ok, now) {
 				// 被限流、上一轮的「已加白」还够新：结果不动，日志记成沿用（不算失败）
@@ -615,8 +624,11 @@ func reportTargetResult(kind, target string, po0 bool) ([]map[string]any, *po0Re
 		}
 		return []map[string]any{{"kind": kind, "ok": false, "error": err.Error()}}, nil
 	}
+	v2 := po0 && po0IsV2URL(target)
 	families := []string{"tcp4", "tcp6"}
-	if ip := net.ParseIP(u.Hostname()); ip != nil {
+	if v2 {
+		families = []string{"tcp4"}
+	} else if ip := net.ParseIP(u.Hostname()); ip != nil {
 		if ip.To4() != nil {
 			families = []string{"tcp4"}
 		} else {
@@ -635,13 +647,28 @@ func reportTargetResult(kind, target string, po0 bool) ([]map[string]any, *po0Re
 		if label != "" {
 			res["token"] = label
 		}
-		status, body, err := reportOnce(target, family, po0)
+		var status int
+		var body []byte
+		var err error
+		if v2 {
+			res["service_id"] = po0ServiceIDFromURL(target)
+			if status, body, err = reportPo0V2(target); err == nil && status == http.StatusOK {
+				// v2 成功时的应答还没实测过：记一行应答开头（脱敏），格式确认后去掉
+				res["head"] = ggySnippet([]byte(redactPo0Tokens(string(body))))
+			}
+		} else {
+			status, body, err = reportOnce(target, family, po0)
+		}
 		if po0 {
 			var r po0Result
 			if err != nil {
 				r = po0Result{Kind: po0KindFailed, Message: redactPo0Tokens(reportErrorText(err)), Slot: slot}
 			} else {
-				r = judgePo0Response(status, body, slot)
+				if v2 {
+					r = judgePo0V2Response(status, body, slot)
+				} else {
+					r = judgePo0Response(status, body, slot)
+				}
 				r.Message = redactPo0Tokens(r.Message)
 			}
 			judged = append(judged, r)
@@ -684,13 +711,14 @@ func reportErrorText(err error) string {
 }
 
 // 每台目标一行（同 GGY 的写法）：IPv4 / IPv6 有一发成功就算成功——只有 IPv4 的网络里 IPv6 那发失败不算错，
-// 不然每 10 分钟记一行假失败；都失败才写原因
+// 不然每 10 分钟记一行假失败；都失败才写原因。po0 v2 的主机全都一样：有名字写名字，没有写 serviceId + 脱敏 token
 func reportLogLines(results []map[string]any) []string {
 	type target struct {
 		kind, host string
 		ok         []string
 		errs       []string
 		kept       string // po0 被限流、沿用上一轮结果时的说明
+		head       string // po0 v2 的 200 应答开头
 	}
 	var order []*target
 	byKey := map[string]*target{}
@@ -703,11 +731,22 @@ func reportLogLines(results []map[string]any) []string {
 		if token, _ := r["token"].(string); token != "" {
 			host += " " + token
 		}
-		t := byKey[kind+"|"+host]
+		key, show := kind+"|"+host, host
+		if id, _ := r["service_id"].(int64); id != 0 {
+			key += "|" + strconv.FormatInt(id, 10) // 名字可能重复，分行按 serviceId
+			token, _ := r["token"].(string)
+			if show, _ = r["name"].(string); show == "" {
+				show = fmt.Sprintf("serviceId %d %s", id, token)
+			}
+		}
+		t := byKey[key]
 		if t == nil {
-			t = &target{kind: kind, host: host}
-			byKey[kind+"|"+host] = t
+			t = &target{kind: kind, host: show}
+			byKey[key] = t
 			order = append(order, t)
+		}
+		if head, _ := r["head"].(string); head != "" {
+			t.head = head
 		}
 		family := "IPv4"
 		if f, _ := r["family"].(string); f == "tcp6" {
@@ -737,6 +776,9 @@ func reportLogLines(results []map[string]any) []string {
 			lines = append(lines, name+"："+t.kept)
 		} else {
 			lines = append(lines, name+"：失败（"+strings.Join(t.errs, "；")+"）")
+		}
+		if t.head != "" {
+			lines = append(lines, name+" 的应答："+t.head)
 		}
 	}
 	return lines
@@ -777,9 +819,18 @@ func reportOnce(target, family string, po0 bool) (int, []byte, error) {
 var po0StatePath = "/etc/meowx/po0.json"
 
 type po0Custom struct {
-	Address string `json:"address"`
-	Token   string `json:"token"`
-	Note    string `json:"note,omitempty"` // 备注（只存本机，不进上报请求；老文件没有 = 没有备注）
+	Address   string `json:"address"` // v2 没有地址时写空串，字段必须在
+	Token     string `json:"token"`
+	Note      string `json:"note,omitempty"`    // 备注（只存本机，不进上报请求；老文件没有 = 没有备注）
+	Version   string `json:"version,omitempty"` // v2 才写；老文件没有 = v1
+	ServiceID int64  `json:"service_id,omitempty"`
+}
+
+func (c po0Custom) reportURL() string {
+	if c.Version == po0VersionV2 {
+		return po0V2ReportURL(po0V2Endpoint, c.ServiceID, c.Token)
+	}
+	return po0ReportURL(c.Address, c.Token)
 }
 
 // 主控下发的一台 po0（GET /user/po0-servers 的一条，原样存着：本机修改要拿主控原值作参照、恢复时也要它）。
@@ -791,7 +842,11 @@ type po0PanelServer struct {
 	Address  string `json:"address,omitempty"` // 管理员配的加白地址（可能没有；配了时 url 按它拼）
 	Token    string `json:"token,omitempty"`   // pgnfw_…，不含 @槽位
 	Slot     *int   `json:"slot,omitempty"`
-	URL      string `json:"url"`
+	URL      string `json:"url"` // v1 上报地址；没有 v1 地址时为空
+	// 接口版本（规格 po0-v2-clients.md §2.1）：v2 才写，没有 = v1；service_id / url_v2 主控填了就给，version 是 v1 时也可能有
+	Version   string `json:"version,omitempty"`
+	ServiceID int64  `json:"service_id,omitempty"`
+	URLV2     string `json:"url_v2,omitempty"`
 }
 
 type po0State struct {
@@ -834,11 +889,28 @@ func (po *po0State) reportURLs() []string {
 		}
 	}
 	for _, c := range po.Custom {
-		if u := po0ReportURL(c.Address, c.Token); u != "" {
+		if u := c.reportURL(); u != "" {
 			add(u)
 		}
 	}
 	return out
+}
+
+// 上报地址 → 名字（主控给的名字 / 自己写的备注，没有的不在里面），写日志用
+func (po *po0State) reportNames() map[string]string {
+	names := map[string]string{}
+	add := func(u, name string) {
+		if names[u] == "" && name != "" {
+			names[u] = name
+		}
+	}
+	for _, s := range po.Panel {
+		add(po0EffectiveURL(s, po.override(s.Key)), s.Name)
+	}
+	for _, c := range po.Custom {
+		add(c.reportURL(), c.Note)
+	}
+	return names
 }
 
 func (po *po0State) save() error {
@@ -886,8 +958,20 @@ func po0Main(args []string) (any, error) {
 		if _, err := po0Fetch(st, po); err != nil {
 			return nil, err
 		}
-	case "add":
-		if len(args) < 3 {
+	case "add", "add-v2":
+		// add 的地址参数也认整条上报链接（这时 token 留空或不给）
+		var entry po0Custom
+		isLink := false
+		if cmd == "add" && len(args) > 1 {
+			var err error
+			if entry, isLink, err = po0ParseLink(args[1]); err != nil {
+				return nil, err
+			}
+		}
+		if len(args) < 3 && !isLink {
+			if cmd == "add-v2" {
+				return nil, errors.New("用法：po0 add-v2 <serviceId> <token> [备注]")
+			}
 			return nil, errors.New("用法：po0 add <地址> <token> [备注]")
 		}
 		note := ""
@@ -897,20 +981,30 @@ func po0Main(args []string) (any, error) {
 				return nil, err
 			}
 		}
-		address := normalizePo0Address(args[1])
-		if address == "" {
-			return nil, errors.New("地址不合法：填 IP 或域名，可带端口")
+		if isLink {
+			if len(args) > 2 && strings.TrimSpace(args[2]) != "" {
+				return nil, errors.New("链接里已经带了 token，token 留空")
+			}
+		} else {
+			if cmd == "add-v2" {
+				id, ok := po0ParseServiceID(args[1])
+				if !ok {
+					return nil, errors.New("serviceId 不合法：应为正整数")
+				}
+				entry.Version, entry.ServiceID = po0VersionV2, id
+			} else if entry.Address = normalizePo0Address(args[1]); entry.Address == "" {
+				return nil, errors.New("地址不合法：填 IP 或域名，可带端口")
+			}
+			if entry.Token = strings.TrimSpace(args[2]); !isValidPo0Token(entry.Token) {
+				return nil, errors.New("token 不合法：应为 pgnfw_ 开头")
+			}
 		}
-		token := strings.TrimSpace(args[2])
-		if !isValidPo0Token(token) {
-			return nil, errors.New("token 不合法：应为 pgnfw_ 开头")
-		}
-		// 只有「地址 + token 都一样」才算重复、不重复加；同一地址不同 token 要保留成另一条。
+		// 只有上报地址（含 token、v2 还含 serviceId）一样才算重复、不重复加；同一地址不同 token 要保留成另一条。
 		// po0 的加白地址可能相同而 token 不同（几份套餐共用一台 po0），得用不同 token 各报一次；
 		// reportURLs() 按含 token 的完整上报 URL 去重，两条都会报。以前只按地址去重、把 token 换掉，少报了。
 		exists := false
 		for i, c := range po.Custom {
-			if c.Address == address && c.Token == token {
+			if c.reportURL() == entry.reportURL() {
 				exists = true
 				if note != "" {
 					po.Custom[i].Note = note // 重复添加时带了备注：只更新备注
@@ -922,7 +1016,8 @@ func po0Main(args []string) (any, error) {
 			if len(po.Custom) >= 16 {
 				return nil, errors.New("最多 16 台") // 同客户端 UserOverridesStore.maxEntries
 			}
-			po.Custom = append(po.Custom, po0Custom{Address: address, Token: token, Note: note})
+			entry.Note = note
+			po.Custom = append(po.Custom, entry)
 		}
 	case "note":
 		// 改备注（空 = 清除）：只改本机存的备注，不触发上报
@@ -952,7 +1047,7 @@ func po0Main(args []string) (any, error) {
 	case "panel-set", "panel-reset":
 		// 改 / 恢复主控下发的一台（meowx_po0override.go）。有效上报地址变了且开着总开关：让外壳立刻报一次
 		if len(args) < 2 {
-			return nil, errors.New("用法：po0 panel-set <键> [address=…] [token=…] [slot=…] [enabled=1|0] | po0 panel-reset <键>")
+			return nil, errors.New("用法：po0 panel-set <键> [version=v1|v2] [address=…] [service_id=…] [token=…] [slot=…] [enabled=1|0] | po0 panel-reset <键>")
 		}
 		s := po.panelServer(args[1])
 		if s == nil {
@@ -990,8 +1085,11 @@ func po0Main(args []string) (any, error) {
 	}
 	custom := make([]map[string]any, 0, len(po.Custom))
 	for _, c := range po.Custom {
-		custom = append(custom, withResult(map[string]any{"address": c.Address, "token": maskPo0Token(c.Token), "note": c.Note},
-			po0ReportURL(c.Address, c.Token)))
+		row := map[string]any{"address": c.Address, "token": maskPo0Token(c.Token), "note": c.Note, "version": po0VersionV1}
+		if c.Version == po0VersionV2 {
+			row["version"], row["service_id"] = po0VersionV2, c.ServiceID
+		}
+		custom = append(custom, withResult(row, c.reportURL()))
 	}
 	// 主控登记的每台带有效值、主控原值与本机修改（po0PanelRow）；结果按有效上报地址取，本机关掉的那台没有结果
 	panel := make([]map[string]any, 0, len(po.Panel))
@@ -1142,6 +1240,9 @@ func splitPo0Token(token string) (string, string) {
 
 // 上报地址 → 脱敏的 token（含 @槽位），写日志时区分同一台 po0 上的几个 token；认不出来返回空
 func po0URLLabel(u *url.URL) string {
+	if raw := u.String(); po0IsV2URL(raw) {
+		return maskPo0Token(po0TokenWithSlot(u.Query().Get("token"), po0SlotFromURL(raw)))
+	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 	for i, p := range parts {
 		if strings.HasPrefix(p, "pgnfw_") && i+1 < len(parts) {

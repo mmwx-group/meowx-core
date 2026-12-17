@@ -114,7 +114,7 @@ func TestRealtimeEntryFailoverAndAck(t *testing.T) {
 		t.Fatalf("auth frame = %+v", auths)
 	}
 	caps, _ := auths[0]["caps"].([]any)
-	if len(caps) != 3 || caps[0] != "entry_v2" || caps[1] != "sub_v2" || caps[2] != "ack" {
+	if len(caps) != 4 || caps[0] != "entry_v2" || caps[1] != "sub_v2" || caps[2] != "ack" || caps[3] != "po0_v2" {
 		t.Fatalf("caps = %v", caps)
 	}
 	if hasUplink(up, "entry_ack", 7, 0) {

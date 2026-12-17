@@ -228,6 +228,7 @@ func Configure(channels []Channel, hook *Hook) error {
 	subs.setHook(hook)
 	if len(list) == 0 {
 		subs.stop()
+		po0.stop()
 	}
 	return nil
 }

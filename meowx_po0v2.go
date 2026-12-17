@@ -150,7 +150,7 @@ func po0ParseLink(raw string) (c po0Custom, ok bool, err error) {
 func reportPo0V2(target string) (int, []byte, error) {
 	client := ggyHTTPClient()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := ggyGet(client, target)
+	resp, err := ggyGet(client, target, "MeowX") // 在 Cloudflare 后面，不带 User-Agent 可能被拦；各端都带 MeowX
 	if err != nil {
 		return 0, nil, err
 	}

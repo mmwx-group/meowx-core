@@ -194,20 +194,20 @@ func ggyHTTPClient() *http.Client {
 	}
 }
 
-// 同一条请求也给 po0 v2 用（reportPo0V2）
-func ggyGet(client *http.Client, target string) (*http.Response, error) {
+// 同一条请求也给 po0 v2 用（reportPo0V2）；userAgent 空值 = 不发 User-Agent
+func ggyGet(client *http.Client, target, userAgent string) (*http.Response, error) {
 	req, err := http.NewRequest(http.MethodGet, target, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "") // 空值 = 不发 User-Agent
-	req.Close = true                 // Connection: close
+	req.Header.Set("User-Agent", userAgent)
+	req.Close = true // Connection: close
 	return client.Do(req)
 }
 
 func reportGGY(token string) ggyOutcome {
-	resp, err := ggyGet(ggyHTTPClient(), ggyReportURL(token))
+	resp, err := ggyGet(ggyHTTPClient(), ggyReportURL(token), "")
 	if err != nil {
 		// url.Error 的文字里带整条地址（含 token），只留底下的原因
 		var uerr *url.Error

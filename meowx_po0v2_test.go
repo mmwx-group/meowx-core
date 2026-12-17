@@ -288,6 +288,9 @@ func newFakePo0(t *testing.T, reply func(w http.ResponseWriter, r *http.Request)
 	var got []po0FakeRequest
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		if po0IsV2URL(r.URL.String()) && r.Header.Get("User-Agent") != "MeowX" {
+			t.Errorf("v2 的 User-Agent：%q", r.Header.Get("User-Agent"))
+		}
 		mu.Lock()
 		got = append(got, po0FakeRequest{r.Method, r.URL.Path, r.URL.RawQuery, string(body), r.Header.Get("Content-Type")})
 		mu.Unlock()

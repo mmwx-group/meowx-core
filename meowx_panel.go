@@ -6,7 +6,8 @@ package main
 //	meowx-core panel login 'miaomiaowu://login?host=…&code=…'
 //	meowx-core panel status | profile | subscriptions | firewall | report | logout
 //	meowx-core panel po0 status | enable | disable | fetch | add <地址> <token> [备注] | add-v2 <serviceId> <token> [备注] |
-//	                     note <序号> [备注] | remove <序号>
+//	                     note <序号> [备注] | remove <序号> |
+//	                     edit <序号> [version=v1|v2] [address=…] [service_id=…] [token=…] [slot=…] [note=…]
 //	                                                       （结果与备注见 meowx_po0result.go；v2 见 meowx_po0v2.go。add 的地址也认
 //	                                                       整条 v1 / v2 上报链接，这时 token 留空。fetch 之后上报地址变没变看
 //	                                                       po0.json 的 report_urls）
@@ -830,6 +831,87 @@ func (c po0Custom) reportURL() string {
 	return po0ReportURL(c.Address, c.Token)
 }
 
+// 按编辑框提交的字段改自己添加的一条（名字=值，同 panel-set）：没给的字段保持原值；token 留空 = 不改（界面只有脱敏写法），
+// 不带 @槽位（槽位单独一栏，留空 = 不带槽位）；地址与 serviceId 只在选中的版本下校验，另一种的值留着（切回去还在）
+func po0EditCustom(c po0Custom, fields []string) (po0Custom, error) {
+	secret, slotText := splitPo0Token(c.Token)
+	var slot *int
+	if n, err := strconv.Atoi(slotText); err == nil {
+		slot = &n
+	}
+	version := po0VersionV1
+	if c.Version == po0VersionV2 {
+		version = po0VersionV2
+	}
+	for _, f := range fields {
+		if v, ok := strings.CutPrefix(f, "version="); ok {
+			if version = strings.TrimSpace(v); version != po0VersionV1 && version != po0VersionV2 {
+				return c, errors.New("接口版本只能是 v1 或 v2")
+			}
+		}
+	}
+	for _, f := range fields {
+		name, value, ok := strings.Cut(f, "=")
+		if !ok {
+			return c, fmt.Errorf("参数要写成 名字=值：%q", f)
+		}
+		value = strings.TrimSpace(value)
+		switch name {
+		case "version":
+		case "address":
+			if a := normalizePo0Address(value); a != "" {
+				c.Address = a
+			} else if version == po0VersionV1 {
+				return c, errors.New("地址不合法：填 IP 或域名，可带端口")
+			}
+		case "service_id":
+			if n, ok := po0ParseServiceID(value); ok {
+				c.ServiceID = n
+			} else if version == po0VersionV2 {
+				return c, errors.New("serviceId 不合法：应为正整数")
+			}
+		case "token":
+			if value == "" {
+				continue
+			}
+			if !po0SecretPattern.MatchString(value) {
+				return c, errors.New("token 不合法：应为 pgnfw_ 开头，不带 @槽位（槽位单独填）")
+			}
+			secret = value
+		case "slot":
+			switch value {
+			case "", "none", "-1":
+				slot = nil
+			default:
+				n, err := strconv.Atoi(value)
+				if err != nil || n < 0 || n > 99 || strings.TrimLeft(value, "0123456789") != "" {
+					return c, errors.New("槽位应为 0–99 的整数，留空 = 不带槽位")
+				}
+				slot = &n
+			}
+		case "note":
+			note, err := normalizeNote(value)
+			if err != nil {
+				return c, err
+			}
+			c.Note = note
+		default:
+			return c, fmt.Errorf("不认识的参数 %q", name)
+		}
+	}
+	c.Token = po0TokenWithSlot(secret, slot)
+	c.Version = "" // v1 不写，同老数据
+	if version == po0VersionV2 {
+		c.Version = po0VersionV2
+		if c.ServiceID == 0 {
+			return c, errors.New("请填写 serviceId（正整数）")
+		}
+	} else if c.Address == "" {
+		return c, errors.New("请填写上报地址")
+	}
+	return c, nil
+}
+
 // 主控下发的一台 po0（GET /user/po0-servers 的一条，原样存着：本机修改要拿主控原值作参照、恢复时也要它）。
 // 老版本只存 name / url（没有 key），见 po0State.panelLegacy
 type po0PanelServer struct {
@@ -1032,6 +1114,30 @@ func po0Main(args []string) (any, error) {
 			}
 		}
 		po.Custom[i].Note = note
+	case "edit":
+		// 改自己添加的一条（同客户端的「修改 po0 服务器」）：没给的字段不变，token 留空 = 不改。上报地址变了且开着总开关：让外壳立刻报一次
+		if len(args) < 2 {
+			return nil, errors.New("用法：po0 edit <序号> [version=v1|v2] [address=…] [service_id=…] [token=…] [slot=…] [note=…]")
+		}
+		i, err := strconv.Atoi(args[1])
+		if err != nil || i < 0 || i >= len(po.Custom) {
+			return nil, errors.New("没有这一项")
+		}
+		next, err := po0EditCustom(po.Custom[i], args[2:])
+		if err != nil {
+			return nil, err
+		}
+		before, after := po.Custom[i].reportURL(), next.reportURL()
+		for j, c := range po.Custom {
+			if j != i && c.reportURL() == after {
+				if next.Version == po0VersionV2 {
+					return nil, errors.New("这个 serviceId 与 token 已经添加过")
+				}
+				return nil, errors.New("这个地址与 token 已经添加过")
+			}
+		}
+		po.Custom[i] = next
+		reportNow = po.Enabled && after != before
 	case "remove":
 		if len(args) < 2 {
 			return nil, errors.New("用法：po0 remove <序号>")
@@ -1084,7 +1190,10 @@ func po0Main(args []string) (any, error) {
 	for _, c := range po.Custom {
 		row := map[string]any{"address": c.Address, "token": maskPo0Token(c.Token), "note": c.Note, "version": po0VersionV1}
 		if c.Version == po0VersionV2 {
-			row["version"], row["service_id"] = po0VersionV2, c.ServiceID
+			row["version"] = po0VersionV2
+		}
+		if c.ServiceID != 0 {
+			row["service_id"] = c.ServiceID // v1 的也给：改过版本又切回来时编辑框里还在
 		}
 		custom = append(custom, withResult(row, c.reportURL()))
 	}
@@ -1098,7 +1207,7 @@ func po0Main(args []string) (any, error) {
 	}
 	out := map[string]any{"success": true, "enabled": po.Enabled, "custom": custom, "panel": panel,
 		"report_count": len(po.reportURLs()), "fetched_at": po.PanelFetchedAt}
-	if cmd == "panel-set" || cmd == "panel-reset" {
+	if cmd == "panel-set" || cmd == "panel-reset" || cmd == "edit" {
 		out["report_now"] = reportNow
 	}
 	return out, nil

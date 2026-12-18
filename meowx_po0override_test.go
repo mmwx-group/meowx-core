@@ -394,3 +394,108 @@ func TestPo0LegacyPanelState(t *testing.T) {
 		t.Fatalf("row = %v", row)
 	}
 }
+
+// 改自己添加的一条（po0 edit）：没给的字段不变、token 留空不改、槽位单独一栏（留空 = 去掉）；上报地址变了才 report_now；
+// 与别的条目重复、缺地址 / serviceId、token 带 @ 都拒；输出只有脱敏的 token
+func TestPo0EditCustomCommand(t *testing.T) {
+	dir := t.TempDir()
+	savedState, savedResult, savedGGY := po0StatePath, po0ResultPath, ggyResultPath
+	defer func() { po0StatePath, po0ResultPath, ggyResultPath = savedState, savedResult, savedGGY }()
+	po0StatePath = filepath.Join(dir, "po0.json")
+	po0ResultPath = filepath.Join(dir, "po0-results.json")
+	ggyResultPath = filepath.Join(dir, "ggy.json")
+
+	run := func(args ...string) map[string]any {
+		t.Helper()
+		out, err := po0Main(args)
+		if err != nil {
+			t.Fatalf("po0 %v: %v", args, err)
+		}
+		data, _ := json.Marshal(out)
+		for _, tok := range []string{po0PanelTokenA, po0PanelTokenB, po0LocalToken} {
+			if strings.Contains(string(data), tok) {
+				t.Fatalf("输出带出了完整 token：%s", data)
+			}
+		}
+		var m map[string]any
+		_ = json.Unmarshal(data, &m)
+		return m
+	}
+	row := func(m map[string]any, i int) map[string]any { return m["custom"].([]any)[i].(map[string]any) }
+	saved := func(i int) po0Custom {
+		t.Helper()
+		p, err := loadPo0State()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.Custom[i]
+	}
+
+	run("enable")
+	run("add", "1.2.3.4", po0PanelTokenA, "家里")
+	run("add", "1.2.3.4", po0PanelTokenB+"@2")
+
+	// 只加槽位：token 留空不改、地址与备注不动，上报地址变了 → 该报
+	st := run("edit", "0", "token=", "slot=5")
+	if r := row(st, 0); st["report_now"] != true || r["slot"] != float64(5) || r["token"] != "pgnfw_••••1111@5" || r["note"] != "家里" || r["address"] != "1.2.3.4" {
+		t.Fatalf("加槽位：%v / %v", st["report_now"], r)
+	}
+	if c := saved(0); c.Token != po0PanelTokenA+"@5" || c.reportURL() != "https://1.2.3.4/api/firewall/"+po0PanelTokenA+"/add?slot=5" {
+		t.Fatalf("saved = %+v", c)
+	}
+	// 只改备注：上报地址没变，不报
+	if st = run("edit", "0", "note=  公司 "); st["report_now"] != false || row(st, 0)["note"] != "公司" {
+		t.Fatalf("改备注：%v / %v", st["report_now"], row(st, 0))
+	}
+	// 去掉槽位、换地址与 token
+	st = run("edit", "0", "address=fw.example.com:8443", "token="+po0LocalToken, "slot=")
+	if r := row(st, 0); st["report_now"] != true || r["slot"] != nil || r["address"] != "fw.example.com:8443" || r["token"] != "pgnfw_••••3333" {
+		t.Fatalf("换地址：%v", r)
+	}
+	// 切到 v2：要 serviceId；切回 v1 时地址还在
+	if _, err := po0Main([]string{"edit", "0", "version=v2"}); err == nil {
+		t.Fatal("v2 没有 serviceId 应该被拒")
+	}
+	st = run("edit", "0", "version=v2", "service_id=42")
+	if r := row(st, 0); r["version"] != "v2" || r["service_id"] != float64(42) {
+		t.Fatalf("v2：%v", r)
+	}
+	if c := saved(0); c.Version != po0VersionV2 || c.Address != "fw.example.com:8443" || !strings.Contains(c.reportURL(), "serviceId=42") {
+		t.Fatalf("v2 saved = %+v / %s", c, c.reportURL())
+	}
+	st = run("edit", "0", "version=v1")
+	if r := row(st, 0); r["version"] != "v1" || r["address"] != "fw.example.com:8443" || r["service_id"] != float64(42) {
+		t.Fatalf("切回 v1：%v", r)
+	}
+	if c := saved(0); c.Version != "" {
+		t.Fatalf("v1 不写 version：%+v", c)
+	}
+
+	// 改成和第二条一样（同地址、同 token、同槽位）：拒
+	if _, err := po0Main([]string{"edit", "0", "address=1.2.3.4", "token=" + po0PanelTokenB, "slot=2"}); err == nil || !strings.Contains(err.Error(), "已经添加过") {
+		t.Fatalf("重复：%v", err)
+	}
+	for _, bad := range [][]string{
+		{"edit", "5", "slot=1"},
+		{"edit", "0", "slot=100"},
+		{"edit", "0", "slot=a"},
+		{"edit", "0", "token=" + po0LocalToken + "@3"},
+		{"edit", "0", "address=bad/addr"},
+		{"edit", "0", "version=v3"},
+		{"edit", "0", "enabled=0"},
+		{"edit", "0", "slot"},
+	} {
+		if _, err := po0Main(bad); err == nil {
+			t.Errorf("%v 应该被拒", bad)
+		}
+	}
+	// 拒掉的不落盘
+	if c := saved(0); c.Token != po0LocalToken || c.Address != "fw.example.com:8443" {
+		t.Fatalf("拒掉后 saved = %+v", c)
+	}
+	// 总开关关着：改了也不报
+	run("disable")
+	if st = run("edit", "1", "slot=7"); st["report_now"] != false || row(st, 1)["slot"] != float64(7) {
+		t.Fatalf("关着时：%v / %v", st["report_now"], row(st, 1))
+	}
+}

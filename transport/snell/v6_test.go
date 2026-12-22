@@ -418,7 +418,7 @@ func TestSnellV6ParseMode(t *testing.T) {
 }
 
 func TestSnellV6Request(t *testing.T) {
-	request, err := v6AppendRequest(nil, CommandConnectV2, "example.com", 443)
+	request, err := v6AppendRequest(nil, CommandConnectV2, nil, "example.com", 443)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -427,12 +427,49 @@ func TestSnellV6Request(t *testing.T) {
 	if !bytes.Equal(request, want) {
 		t.Fatalf("unexpected connect request: %x", request)
 	}
-	request, err = v6AppendRequest(nil, CommandUDP, "", 0)
+	request, err = v6AppendRequest(nil, CommandUDP, nil, "", 0)
 	if err != nil || !bytes.Equal(request, []byte{Version, CommandUDP, 0}) {
 		t.Fatalf("unexpected udp request: %x, %v", request, err)
 	}
-	if _, err = v6AppendRequest(nil, CommandConnectV2, strings.Repeat("a", 256), 1); err == nil {
+	if _, err = v6AppendRequest(nil, CommandConnectV2, nil, strings.Repeat("a", 256), 1); err == nil {
 		t.Fatal("over-long host should be rejected")
+	}
+}
+
+// The client ID ("userkey") sits between the command and the target, exactly
+// where WriteHeader and WriteUDPHeader of the shared request layer put it.
+func TestSnellV6RequestClientID(t *testing.T) {
+	clientID := []byte("user-1")
+	request, err := v6AppendRequest(nil, CommandConnectV2, clientID, "example.com", 443)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcpConn := &bufferConn{}
+	if err = WriteHeader(tcpConn, "example.com", 443, Version6, true, clientID); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(request, tcpConn.Bytes()) {
+		t.Fatalf("connect request %x differs from the shared header %x", request, tcpConn.Bytes())
+	}
+
+	request, err = v6AppendRequest(nil, CommandUDP, clientID, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	udpConn := &bufferConn{}
+	if err = WriteUDPHeader(udpConn, Version6, clientID); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(request, udpConn.Bytes()) {
+		t.Fatalf("udp request %x differs from the shared header %x", request, udpConn.Bytes())
+	}
+
+	oversized := bytes.Repeat([]byte{'x'}, MaxClientIDLength+1)
+	if _, err = v6AppendRequest(nil, CommandConnectV2, oversized, "example.com", 443); err == nil {
+		t.Fatal("over-long client ID should be rejected")
+	}
+	if _, err = NewV6Client(V6Option{PSK: []byte("psk"), ClientID: oversized}); err == nil {
+		t.Fatal("over-long client ID should be rejected by the client")
 	}
 }
 

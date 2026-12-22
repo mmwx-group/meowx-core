@@ -67,6 +67,9 @@ func (m V6Mode) String() string {
 type V6Option struct {
 	PSK  []byte
 	Mode V6Mode
+	// ClientID is the optional per-user identity ("userkey") sent in every
+	// request header. It is at most MaxClientIDLength bytes long.
+	ClientID []byte
 	// Reuse keeps finished connections in a pool for later requests.
 	Reuse bool
 	// Dial opens a new connection to the server. It is required when Reuse
@@ -76,12 +79,13 @@ type V6Option struct {
 
 // V6Client creates Snell v6 connections. It is safe for concurrent use.
 type V6Client struct {
-	psk     []byte
-	mode    V6Mode
-	profile *v6Profile
-	reuse   bool
-	dial    func(ctx context.Context) (net.Conn, error)
-	pool    v6Pool
+	psk      []byte
+	mode     V6Mode
+	clientID []byte
+	profile  *v6Profile
+	reuse    bool
+	dial     func(ctx context.Context) (net.Conn, error)
+	pool     v6Pool
 
 	unregisterReset func()
 }
@@ -95,14 +99,18 @@ func NewV6Client(option V6Option) (*V6Client, error) {
 	default:
 		return nil, fmt.Errorf("snell: unknown v6 mode: %d", int(option.Mode))
 	}
+	if len(option.ClientID) > MaxClientIDLength {
+		return nil, errors.New("snell: client ID too long")
+	}
 	if option.Reuse && option.Dial == nil {
 		return nil, errors.New("snell: missing dialer")
 	}
 	client := &V6Client{
-		psk:   option.PSK,
-		mode:  option.Mode,
-		reuse: option.Reuse,
-		dial:  option.Dial,
+		psk:      option.PSK,
+		mode:     option.Mode,
+		clientID: option.ClientID,
+		reuse:    option.Reuse,
+		dial:     option.Dial,
 	}
 	if option.Mode == V6ModeDefault {
 		client.profile = newV6Profile(option.PSK)
@@ -132,12 +140,16 @@ func (c *V6Client) newRecordIO(conn net.Conn) (*v6RecordReader, v6RecordWriter, 
 	return newV6RecordReader(conn, c.mode, c.psk, c.profile), writer, nil
 }
 
-// v6AppendRequest appends a request to b. The client identifier is always
-// empty. TCP requests use the reusable connect command whether or not the
-// client pools connections; the server answers every stream with a zero chunk
-// either way.
-func v6AppendRequest(b []byte, command byte, host string, port uint16) ([]byte, error) {
-	b = append(b, Version, command, 0)
+// v6AppendRequest appends a request to b. clientID is the optional per-user
+// identity and may be empty. TCP requests use the reusable connect command
+// whether or not the client pools connections; the server answers every
+// stream with a zero chunk either way.
+func v6AppendRequest(b []byte, command byte, clientID []byte, host string, port uint16) ([]byte, error) {
+	if len(clientID) > MaxClientIDLength {
+		return nil, errors.New("snell: client ID too long")
+	}
+	b = append(b, Version, command, byte(len(clientID)))
+	b = append(b, clientID...)
 	if command == CommandConnectV2 {
 		// The target is a host string even for literal IP addresses.
 		if len(host) > 255 {
@@ -196,7 +208,7 @@ func v6ReadReply(reader *v6RecordReader) error {
 // this request only, and returns the proxied connection. The request is
 // written before StreamConn returns; the reply is read by the first Read.
 func (c *V6Client) StreamConn(conn net.Conn, host string, port uint16) (net.Conn, error) {
-	request, err := v6AppendRequest(nil, CommandConnectV2, host, port)
+	request, err := v6AppendRequest(nil, CommandConnectV2, c.clientID, host, port)
 	if err != nil {
 		return nil, err
 	}
@@ -259,7 +271,7 @@ func (c *v6Conn) CloseWrite() error {
 // record with the first datagram, and datagrams must not be sent before the
 // tunnel is confirmed.
 func (c *V6Client) StreamPacketConn(conn net.Conn) (*V6PacketConn, error) {
-	request, err := v6AppendRequest(nil, CommandUDP, "", 0)
+	request, err := v6AppendRequest(nil, CommandUDP, c.clientID, "", 0)
 	if err != nil {
 		return nil, err
 	}

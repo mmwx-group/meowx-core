@@ -24,6 +24,6 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 ```
 ---
 
-**meowC:** vendored copy of `github.com/metacubex/sing-tun` v0.4.28 (GPL-3.0, see LICENSE), used via
+**meowC:** vendored copy of `github.com/metacubex/sing-tun` v0.4.30 (GPL-3.0, see LICENSE), used via
 `replace` in `core/go.mod`. Only change: `stack_system.go` `acceptLoop` keeps accepting after
 transient errors instead of returning (see the comment there).

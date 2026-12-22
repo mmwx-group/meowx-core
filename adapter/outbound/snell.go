@@ -36,6 +36,7 @@ type SnellOption struct {
 	Server            string         `proxy:"server"`
 	Port              int            `proxy:"port"`
 	Psk               string         `proxy:"psk"`
+	UserKey           string         `proxy:"userkey,omitempty"`
 	UDP               bool           `proxy:"udp,omitempty"`
 	Version           int            `proxy:"version,omitempty"`
 	Mode              string         `proxy:"mode,omitempty"` // version 6 only: default / unshaped / unsafe-raw
@@ -110,7 +111,7 @@ func (s *Snell) writeHeaderContext(ctx context.Context, c net.Conn, metadata *C.
 	}
 
 	if metadata.NetWork == C.UDP {
-		err = snell.WriteUDPHeader(c, s.version)
+		err = snell.WriteUDPHeader(c, s.version, nil)
 		if err == nil && s.version >= snell.Version4 {
 			if sc, ok := c.(*snell.Snell); ok {
 				err = sc.ReadReply()
@@ -118,7 +119,7 @@ func (s *Snell) writeHeaderContext(ctx context.Context, c net.Conn, metadata *C.
 		}
 		return
 	}
-	err = snell.WriteHeaderWithReuse(c, metadata.String(), uint(metadata.DstPort), s.version, s.reuse)
+	err = snell.WriteHeader(c, metadata.String(), metadata.DstPort, s.version, s.reuse, nil)
 	return
 }
 
@@ -310,6 +311,9 @@ func NewSnell(option SnellOption) (*Snell, error) {
 		// Snell v5 servers are backward-compatible with v4 clients.
 		option.Version = snell.Version4
 	}
+	if option.UserKey != "" {
+		return nil, fmt.Errorf("snell %s userkey is only supported on version 6", addr)
+	}
 	reuse := option.Version == snell.Version2 || (option.Version == snell.Version4 && option.Reuse)
 	switch option.Version {
 	case snell.Version1, snell.Version2:
@@ -372,6 +376,10 @@ func newSnellV6(option SnellOption, addr string, psk []byte) (*Snell, error) {
 	if err != nil {
 		return nil, fmt.Errorf("snell %s: %w", addr, err)
 	}
+	userKey := []byte(option.UserKey)
+	if len(userKey) > snell.MaxClientIDLength {
+		return nil, fmt.Errorf("snell %s userkey must be at most 255 bytes", addr)
+	}
 
 	s := &Snell{
 		Base: NewBase(BaseOption{
@@ -395,9 +403,10 @@ func newSnellV6(option SnellOption, addr string, psk []byte) (*Snell, error) {
 	s.dialer = option.NewDialer(s.DialOptions())
 
 	s.v6, err = snell.NewV6Client(snell.V6Option{
-		PSK:   psk,
-		Mode:  mode,
-		Reuse: option.Reuse,
+		PSK:      psk,
+		Mode:     mode,
+		ClientID: userKey,
+		Reuse:    option.Reuse,
 		Dial: func(ctx context.Context) (net.Conn, error) {
 			c, err := s.dialer.DialContext(ctx, "tcp", addr)
 			if err != nil {

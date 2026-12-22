@@ -1,7 +1,7 @@
 # MeowX Core
 
 MeowX 各端共用的代理内核：[mihomo](https://github.com/MetaCubeX/mihomo) 的 fork（以 Bettbox v1.19.2 为基线导入，
-已同步到上游 v1.19.33），比官方多 Miu、AnyTLS + REALITY、Snell v6、测速 / 测速榜等。
+已同步到上游 Alpha 分支 d46a8e8b，2026-12-22，v1.19.35 之后，含 naive 出站 / 入站），比官方多 Miu、AnyTLS + REALITY、Snell v6、测速 / 测速榜等。
 
 原先放在 [meowC](https://github.com/mmwx-group/meowC) 的 `core/Clash.Meta`，这里是拆出来的独立仓库（历史一并保留）。
 

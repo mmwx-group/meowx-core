@@ -328,7 +328,7 @@ func (c *V6Client) DialContext(ctx context.Context, host string, port uint16) (c
 	if !c.reuse {
 		return nil, errors.New("snell: connection reuse is disabled")
 	}
-	request, err := v6AppendRequest(nil, CommandConnectV2, host, port)
+	request, err := v6AppendRequest(nil, CommandConnectV2, c.clientID, host, port)
 	if err != nil {
 		return nil, err
 	}

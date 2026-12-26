@@ -57,6 +57,7 @@ const (
 	EasyTier
 	GostRelay
 	Miu
+	Xwan
 )
 
 const (
@@ -249,6 +250,8 @@ func (at AdapterType) String() string {
 		return "GostRelay"
 	case Miu:
 		return "Miu"
+	case Xwan:
+		return "Xwan"
 	case Relay:
 		return "Relay"
 	case Selector:

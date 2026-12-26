@@ -41,6 +41,29 @@ func TestConvertsV2Ray_normal(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestConvertsV2Ray_xwan(t *testing.T) {
+	proxies, err := ConvertsV2Ray([]byte("xwan://p%40ss@example.com:8443,20000-30000/?insecure=1&obfs=salamander&obfs-password=salt&sni=real.example.com&up=30&down=200#x"))
+	assert.Nil(t, err)
+	assert.Equal(t, []map[string]any{{
+		"name":             "x",
+		"type":             "xwan",
+		"server":           "example.com",
+		"port":             "8443",
+		"ports":            "8443,20000-30000",
+		"sni":              "real.example.com",
+		"obfs":             "salamander",
+		"obfs-password":    "salt",
+		"password":         "p@ss",
+		"up":               "30",
+		"down":             "200",
+		"skip-cert-verify": true,
+		"fingerprint":      "",
+	}}, proxies)
+	proxy, err := adapter.ParseProxy(proxies[0])
+	assert.NoError(t, err)
+	assert.Equal(t, "Xwan", proxy.Type().String())
+}
+
 func TestConvertsV2Ray_hysteria2AuthUserinfo(t *testing.T) {
 	tests := []struct {
 		name string

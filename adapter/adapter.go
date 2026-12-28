@@ -15,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/common/xsync"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/entryoverride"
+	"github.com/metacubex/mihomo/component/proxydialer"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 
@@ -55,14 +56,14 @@ func (p *Proxy) AliveForTestUrl(url string) bool {
 
 // DialContext implements C.ProxyAdapter
 func (p *Proxy) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
-	conn, err := p.ProxyAdapter.DialContext(ctx, metadata)
-	return conn, err
+	ctx = proxydialer.WithRelayUser(ctx, p.ProxyAdapter, metadata)
+	return p.ProxyAdapter.DialContext(ctx, metadata)
 }
 
 // ListenPacketContext implements C.ProxyAdapter
 func (p *Proxy) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
-	pc, err := p.ProxyAdapter.ListenPacketContext(ctx, metadata)
-	return pc, err
+	ctx = proxydialer.WithRelayUser(ctx, p.ProxyAdapter, metadata)
+	return p.ProxyAdapter.ListenPacketContext(ctx, metadata)
 }
 
 // DelayHistory implements C.Proxy

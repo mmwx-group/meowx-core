@@ -197,6 +197,8 @@ func panelMain(args []string) int {
 		out, err = panelStatus()
 	case "profile":
 		out, err = panelProfile()
+	case "subscription-fetch":
+		return subscriptionFetch(args[1:], os.Stdin, os.Stdout, panelHTTP)
 	case "subscriptions":
 		out, err = panelSubscriptions()
 	case "firewall":

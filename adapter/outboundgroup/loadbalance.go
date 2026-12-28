@@ -13,6 +13,7 @@ import (
 	"github.com/metacubex/mihomo/common/lru"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/proxydialer"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 
@@ -27,6 +28,7 @@ type LoadBalanceOption struct {
 type LoadBalance struct {
 	*GroupBase
 	disableUDP     bool
+	hashByUser     bool
 	strategyFn     strategyFn
 	testUrl        string
 	expectedStatus string
@@ -118,9 +120,16 @@ func jumpHash(key uint64, buckets int32) int32 {
 	return int32(b)
 }
 
+func (lb *LoadBalance) pick(ctx context.Context, metadata *C.Metadata) C.Proxy {
+	if lb.hashByUser {
+		metadata = proxydialer.ForUserSelection(ctx, metadata)
+	}
+	return lb.Unwrap(metadata, true)
+}
+
 // DialContext implements C.ProxyAdapter
 func (lb *LoadBalance) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Conn, err error) {
-	proxy := lb.Unwrap(metadata, true)
+	proxy := lb.pick(ctx, metadata)
 	c, err = proxy.DialContext(ctx, metadata)
 
 	if err == nil {
@@ -150,7 +159,7 @@ func (lb *LoadBalance) ListenPacketContext(ctx context.Context, metadata *C.Meta
 		}
 	}()
 
-	proxy := lb.Unwrap(metadata, true)
+	proxy := lb.pick(ctx, metadata)
 	return proxy.ListenPacketContext(ctx, metadata)
 }
 
@@ -321,6 +330,7 @@ func NewLoadBalance(option GroupCommonOption, loadBalanceOption LoadBalanceOptio
 			Providers:      providers,
 		}),
 		strategyFn:     strategyFn,
+		hashByUser:     loadBalanceOption.HashKey == "in-user",
 		disableUDP:     option.DisableUDP,
 		testUrl:        option.URL,
 		expectedStatus: option.ExpectedStatus,

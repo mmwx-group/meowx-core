@@ -21,45 +21,68 @@ type HTTPObfs struct {
 	port          string
 	buf           []byte
 	offset        int
+	readErr       error
 	firstRequest  bool
 	firstResponse bool
 }
 
 func (ho *HTTPObfs) Read(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
+	if ho.firstResponse {
+		buf := pool.Get(pool.RelayBufferSize)
+		start, end, err := readResponseHeader(ho.Conn, buf)
+		if start == 0 {
+			pool.Put(buf)
+			return 0, err
+		}
+		ho.firstResponse = false
+		if start == end {
+			pool.Put(buf)
+			if err != nil {
+				return 0, err
+			}
+			return ho.Conn.Read(b)
+		}
+		ho.buf, ho.offset, ho.readErr = buf[:end], start, err
+	}
 	if ho.buf != nil {
 		n := copy(b, ho.buf[ho.offset:])
 		ho.offset += n
 		if ho.offset == len(ho.buf) {
 			pool.Put(ho.buf)
 			ho.buf = nil
-		}
-		return n, nil
-	}
-
-	if ho.firstResponse {
-		buf := pool.Get(pool.RelayBufferSize)
-		n, err := ho.Conn.Read(buf)
-		if err != nil {
-			pool.Put(buf)
-			return 0, err
-		}
-		idx := bytes.Index(buf[:n], []byte("\r\n\r\n"))
-		if idx == -1 {
-			pool.Put(buf)
-			return 0, io.EOF
-		}
-		ho.firstResponse = false
-		length := n - (idx + 4)
-		n = copy(b, buf[idx+4:n])
-		if length > n {
-			ho.buf = buf[:idx+4+length]
-			ho.offset = idx + 4 + n
-		} else {
-			pool.Put(buf)
+			return n, ho.readErr
 		}
 		return n, nil
 	}
 	return ho.Conn.Read(b)
+}
+
+// Keep the original header bound and any payload returned with the delimiter.
+// A zero start means that no complete header was received.
+func readResponseHeader(r io.Reader, buf []byte) (start, end int, err error) {
+	const delimiter = "\r\n\r\n"
+	scan := 0
+	for end < len(buf) {
+		n, readErr := r.Read(buf[end:])
+		end += n
+		if i := bytes.Index(buf[scan:end], []byte(delimiter)); i >= 0 {
+			return scan + i + len(delimiter), end, readErr
+		}
+		if readErr != nil {
+			return 0, end, readErr
+		}
+		if n == 0 {
+			return 0, end, io.ErrNoProgress
+		}
+		// Only a prefix of the delimiter can straddle the next read.
+		if end >= len(delimiter) {
+			scan = end - len(delimiter) + 1
+		}
+	}
+	return 0, end, io.ErrShortBuffer
 }
 
 func (ho *HTTPObfs) Write(b []byte) (int, error) {

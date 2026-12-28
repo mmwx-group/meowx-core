@@ -94,6 +94,9 @@ func TestXwan(t *testing.T) {
 		"obfs":  func(o *XwanOption) { o.Obfs, o.ObfsPassword = "salamander", "salt" },
 		"quic":  func(o *XwanOption) { o.Obfs, o.ObfsPassword = "quic", "salt" },
 		"stun":  func(o *XwanOption) { o.Obfs, o.ObfsPassword = "stun", "salt" },
+		"dtls":  func(o *XwanOption) { o.Obfs, o.ObfsPassword = "dtls", "salt" },
+		"ascii": func(o *XwanOption) { o.Obfs, o.ObfsPassword = "ascii", "salt" },
+		"aes":   func(o *XwanOption) { o.Obfs, o.ObfsPassword = "aes", "salt" },
 		"ports": func(o *XwanOption) { o.Ports, o.Port = strconv.Itoa(o.Port), 0 },
 	} {
 		t.Run(name, func(t *testing.T) {

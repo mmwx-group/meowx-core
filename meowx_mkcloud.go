@@ -29,6 +29,7 @@ type mkcloudResult struct {
 	IP      string `json:"ip,omitempty"`
 	Removed string `json:"removed_ip,omitempty"`
 	Error   string `json:"error,omitempty"`
+	Retry   bool   `json:"retry,omitempty"`
 }
 
 var mkcloudID = regexp.MustCompile(`^[1-9][0-9]{0,17}$`)
@@ -112,6 +113,7 @@ func mkcloudAdd(ctx context.Context, client *http.Client, endpoint, id, key, ip 
 		return result
 	}
 	if ip == "" {
+		result.Retry = true
 		result.Error = "无法获取直连公网 IPv4"
 		return result
 	}
@@ -125,11 +127,13 @@ func mkcloudAdd(ctx context.Context, client *http.Client, endpoint, id, key, ip 
 	req.Header.Set("X-API-Key", key)
 	resp, err := client.Do(req)
 	if err != nil {
+		result.Retry = true
 		result.Error = "无法直连 Mkcloud"
 		return result
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		result.Retry = resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
 		result.Error = fmt.Sprintf("Mkcloud HTTP %d，请检查 API 配置", resp.StatusCode)
 		return result
 	}
@@ -142,6 +146,7 @@ func mkcloudAdd(ctx context.Context, client *http.Client, endpoint, id, key, ip 
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
 	if err != nil || json.Unmarshal(body, &doc) != nil || doc.Code != "0" {
+		result.Retry = err != nil
 		result.Error = "添加失败，请检查产品编号、API 开关和密钥"
 		return result
 	}
@@ -156,6 +161,21 @@ func mkcloudAdd(ctx context.Context, client *http.Client, endpoint, id, key, ip 
 	return result
 }
 
+// A timer pass may skip a product only after that exact product accepted the
+// current public IP. A failed write remains pending even when the IP is stable.
+func mkcloudRefresh(ctx context.Context, client *http.Client, endpoint, ip string, cfg mkcloudSettings, ids []string, results map[string]mkcloudResult, args []string) {
+	for _, id := range ids {
+		if args[0] == "set" && id != args[1] {
+			continue
+		}
+		old := results[id]
+		if args[0] == "report" && len(args) > 1 && args[1] == "--timer" && ip != "" && old.IP == ip && old.Error == "" && !old.Retry {
+			continue
+		}
+		results[id] = mkcloudAdd(ctx, client, endpoint, id, cfg.Products[id], ip)
+	}
+}
+
 func mkcloudMain(args []string, stdin io.Reader) (any, error) {
 	path := filepath.Join(filepath.Dir(panelStatePath), "mkcloud.json")
 	cache := os.Getenv("MEOWX_MKCLOUD_RESULT")
@@ -164,6 +184,10 @@ func mkcloudMain(args []string, stdin io.Reader) (any, error) {
 	}
 	cfg := mkcloudSettings{}
 	if data, err := os.ReadFile(path); err == nil {
+		fi, statErr := os.Lstat(path)
+		if statErr != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0077 != 0 {
+			return nil, errors.New("Mkcloud 凭据文件权限应为 0600")
+		}
 		if json.Unmarshal(data, &cfg) != nil {
 			return nil, errors.New("无法读取 Mkcloud 配置")
 		}
@@ -230,14 +254,18 @@ func mkcloudMain(args []string, stdin io.Reader) (any, error) {
 		ip := mkcloudExit(client, []string{"https://api4.ipify.org/", "https://ipv4.icanhazip.com/"})
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		for _, id := range ids {
-			if op == "set" && id != args[1] {
-				continue
+		mkcloudRefresh(ctx, client, "https://www.mkcloud.net/index.php", ip, cfg, ids, results, args)
+		// A concurrent edit/revocation owns the newer status. Do not overwrite
+		// it with a successful response for an obsolete product key.
+		current, readErr := os.ReadFile(path)
+		var latest mkcloudSettings
+		if readErr != nil || json.Unmarshal(current, &latest) != nil || !latest.Enabled || len(latest.Products) != len(cfg.Products) {
+			return nil, errors.New("Mkcloud 设置已变化，请刷新状态")
+		}
+		for id, key := range cfg.Products {
+			if latest.Products[id] != key {
+				return nil, errors.New("Mkcloud 设置已变化，请刷新状态")
 			}
-			if op == "report" && len(args) > 1 && args[1] == "--timer" && ip != "" && results[id].IP == ip {
-				continue
-			}
-			results[id] = mkcloudAdd(ctx, client, "https://www.mkcloud.net/index.php", id, cfg.Products[id], ip)
 		}
 	}
 	if op != "status" {

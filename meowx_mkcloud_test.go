@@ -82,3 +82,59 @@ func TestMkcloudRequest(t *testing.T) {
 		}
 	}
 }
+
+func TestMkcloudNetworkChangeAndRetry(t *testing.T) {
+	var calls []string
+	var transient = true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.URL.Query().Get("hosting_id")
+		var payload map[string]any
+		if json.NewDecoder(r.Body).Decode(&payload) != nil || r.Header.Get("X-API-Key") != "pwl_testkey"+id {
+			t.Error("wrong product key")
+		}
+		calls = append(calls, id+"="+payload["ip"].(string))
+		if transient && id == "42" {
+			transient = false
+			http.Error(w, "pwl_testkey42", http.StatusServiceUnavailable)
+			return
+		}
+		w.Write([]byte(`{"code":0}`))
+	}))
+	defer srv.Close()
+	cfg := mkcloudSettings{true, map[string]string{"42": "pwl_testkey42", "43": "pwl_testkey43"}}
+	results := map[string]mkcloudResult{}
+	run := func(ip string) {
+		mkcloudRefresh(context.Background(), srv.Client(), srv.URL, ip, cfg, []string{"42", "43"}, results, []string{"report", "--timer"})
+	}
+	run("8.8.8.8")
+	if !results["42"].Retry || strings.Contains(results["42"].Error, "pwl_") || results["43"].IP != "8.8.8.8" {
+		t.Fatal("transient failure not isolated")
+	}
+	run("8.8.8.8")
+	run("8.8.8.8")
+	run("1.1.1.1")
+	if strings.Join(calls, ",") != "42=8.8.8.8,43=8.8.8.8,42=8.8.8.8,42=1.1.1.1,43=1.1.1.1" {
+		t.Fatal(calls)
+	}
+	run("")
+	if !results["42"].Retry || !results["43"].Retry || len(calls) != 5 {
+		t.Fatal("missing IP called vendor")
+	}
+}
+
+func TestMkcloudRejectsReadableKeyFile(t *testing.T) {
+	old := panelStatePath
+	dir := t.TempDir()
+	panelStatePath = filepath.Join(dir, "panel.json")
+	defer func() { panelStatePath = old }()
+	p := filepath.Join(dir, "mkcloud.json")
+	if err := os.WriteFile(p, []byte(`{"enabled":false,"products":{"42":"pwl_testkey42"}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mkcloudMain([]string{"status"}, nil); err == nil || strings.Contains(err.Error(), "pwl_") {
+		t.Fatal("unsafe key file accepted")
+	}
+}

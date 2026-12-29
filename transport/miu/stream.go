@@ -47,7 +47,6 @@ type stream struct {
 	lastWriteAlert bool // true when the most recent Write after Ghost RAW started looked like an inner TLS 1.3 alert (24..300B)
 	lastAlertAt    time.Time
 	lastAlertDown  int64
-	history        []byte
 	frames         []byte
 
 	hold      []byte
@@ -143,20 +142,9 @@ func (s *stream) send(b []byte) error {
 	ready := s.upScan.feed(b)
 	canEnter := ready && l.canSendRaw && l.peerRaw.Load() && upTotal >= rawMinUp
 	enterNow := canEnter && s.upScan.atBoundary()
-	if err := s.sendPacket(l, b, enterNow); err == nil {
-		s.remember(b)
-	} else {
-		if !s.replay(l) {
-			l.close()
-			return err
-		}
-		l = s.lane.Load()
-		canEnter = ready && l.canSendRaw && l.peerRaw.Load() && upTotal >= rawMinUp
-		enterNow = canEnter && s.upScan.atBoundary()
-		if err := s.sendPacket(l, b, enterNow); err != nil {
-			l.close()
-			return err
-		}
+	if err := s.sendPacket(l, b, enterNow); err != nil {
+		l.close()
+		return err
 	}
 	if canEnter {
 		s.raw = true
@@ -253,19 +241,6 @@ func (s *stream) sendPacket(l *lane, b []byte, enterGhost bool) error {
 	return nil
 }
 
-func (s *stream) remember(b []byte) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.replayable {
-		return
-	}
-	if s.sawDown || len(s.history)+len(b) > replayLimit {
-		s.replayable, s.history = false, nil
-		return
-	}
-	s.history = append(s.history, b...)
-}
-
 func (s *stream) flushOpen() {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
@@ -336,7 +311,9 @@ func (s *stream) replay(old *lane) bool {
 		s.mu.Unlock()
 		return true
 	}
-	if !s.replayable || s.sawDown || s.closed.Load() {
+	// A failed or unanswered write can still have reached the target. Only
+	// reconnect a pooled lane before the first application write attempt.
+	if !s.replayable || s.upBytes.Load() != 0 || s.sawDown || s.closed.Load() {
 		s.mu.Unlock()
 		return false
 	}
@@ -351,12 +328,11 @@ func (s *stream) replay(old *lane) bool {
 	if err == nil {
 		rng := newMorphRng()
 		s.upMorph = newStreamMorph(&rng)
-		err = nl.writeStreamPacketEnd(&s.upMorph, appendData(append([]byte(nil), s.open...), s.history), false, s.upEnded)
+		err = nl.writeStreamPacketEnd(&s.upMorph, s.open, false, s.upEnded)
 		if err != nil {
 			nl.close()
 		}
 	}
-	s.history = nil
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

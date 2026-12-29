@@ -357,14 +357,17 @@ func (l *lane) next() (typ byte, payload []byte, err error) {
 	}
 }
 
-// readGhostEnter consumes the 1-byte payload of frGhostEnter directly from l.in without going through
-// tls.Conn.Read, preventing Go's crypto/tls from peeking at the following raw bytes on the wire.
+// Dynamic TLS record sizing can split GhostEnter just before its last byte.
+// Read that byte through TLS and switch only after consuming the entire record.
 func (l *lane) readGhostEnter(n int) error {
 	if n != 1 || !l.canAcceptRaw {
 		return errors.New("miu: unexpected GhostEnter frame")
 	}
-	_, err := l.in.ReadByte()
-	if err != nil || l.in.Len() != 0 {
+	var got int
+	if err := l.fill(l.ctrlBuf[:1], &got); err != nil {
+		return err
+	}
+	if l.in.Len() != 0 {
 		return errors.New("miu: GhostEnter is not the last frame of its record")
 	}
 	return nil
@@ -831,7 +834,7 @@ func (l *lane) writeFramesEnterGhostLocked(frames []byte) error {
 	const geLen = 4 // frGhostEnter(1) + len(2: 0x0001) + 0x00(1)
 	for len(frames) > 0 {
 		room := maxPlain - len(l.prefix)
-		if room <= geLen+smallLimit {
+		if room <= geLen+512 {
 			if err := l.flushPrefix(); err != nil {
 				return err
 			}
@@ -841,10 +844,7 @@ func (l *lane) writeFramesEnterGhostLocked(frames []byte) error {
 			break
 		}
 		// Leave at least 512 bytes for the final record so the record carrying frGhostEnter is never tiny.
-		cut := room
-		if rem := len(frames) - cut; rem < 512 && cut > 1024 {
-			cut -= 512 - rem
-		}
+		cut := minInt(room, len(frames)-512)
 		if err := l.write(frames[:cut]); err != nil {
 			return err
 		}

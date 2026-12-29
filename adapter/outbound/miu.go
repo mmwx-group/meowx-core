@@ -189,6 +189,8 @@ func NewMiu(option MiuOption) (*Miu, error) {
 		MinIdle:    option.MinIdleSession,
 		RawMode:    rawMode,
 		DisableRaw: !miuRawUsable(),
+		// 前置代理可能是动态选路的策略组，复用旧连接会跳过本次路由选择。
+		DisableReuse: option.DialerProxy != "" || option.DialerForAPI != nil,
 	})
 	if err != nil {
 		return nil, err

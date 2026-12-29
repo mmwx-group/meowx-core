@@ -1,6 +1,7 @@
 package miu
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -48,6 +49,7 @@ type Access struct {
 }
 
 // Traffic reports payload bytes carried by a stream in each direction, and how many travelled in Ghost RAW.
+// TCP uploads include only bytes successfully written to the destination.
 type Traffic struct {
 	Up, Down       int64
 	RawUp, RawDown int64
@@ -179,6 +181,9 @@ func (s *Server) Serve(ctx context.Context, conn net.Conn) error {
 	_ = conn.SetReadDeadline(time.Now().Add(s.cfg.HandshakeTimeout))
 
 	ekm, hasEKM := exportChannelBinding(conn)
+	if hasVer && !hasEKM {
+		return errors.New("miu: TLS exporter unavailable")
+	}
 	user, clientFlags, padLen, ok := "", byte(0), 0, false
 	if n == authHead {
 		user, clientFlags, padLen, ok = verifyClientHelloAdaptive(s.users, ekm, hasEKM, time.Now(), h)
@@ -290,8 +295,7 @@ func (s *Server) Serve(ctx context.Context, conn net.Conn) error {
 					// downlink Ghost RAW (blocks malicious plaintext targets from stripping encryption).
 					cur.upScan.feedUplinkSniff((*b)[:n])
 				}
-				cur.traffic.addUp(n, isRaw)
-				if !cur.push(chunk{buf: b, n: n}) {
+				if !cur.push(chunk{buf: b, n: n, raw: isRaw}) {
 					return nil
 				}
 			}
@@ -371,7 +375,8 @@ func (a *activityTimer) stop() {
 type chunk struct {
 	buf     *[]byte
 	n       int
-	barrier chan struct{}
+	raw     bool
+	barrier chan error
 }
 
 type tcpStream struct {
@@ -446,7 +451,7 @@ func (st *tcpStream) run(dest string) {
 				putBuf(c.buf)
 			}
 			if c.barrier != nil {
-				close(c.barrier)
+				c.barrier <- err
 			}
 		}
 		return
@@ -457,27 +462,33 @@ func (st *tcpStream) run(dest string) {
 	if err != nil {
 		st.l.close()
 	}
-	st.mark(false, true)
-	st.down <- err
+	// END may arrive before the last queued writes finish. Keep the activity
+	// timeout armed and settle OnClose only once the upload count is final.
 	<-upDone
 	target.Close()
+	st.mark(false, true)
+	st.down <- err
 }
 
 func (st *tcpStream) pumpUp(target net.Conn, done chan struct{}) {
 	defer close(done)
-	dead := false
+	var writeErr error
 	for c := range st.up {
 		if c.barrier != nil {
-			close(c.barrier)
+			c.barrier <- writeErr
 			continue
 		}
-		if !dead {
-			_, err := target.Write((*c.buf)[:c.n])
-			dead = err != nil
+		if writeErr == nil {
+			var n int
+			n, writeErr = target.Write((*c.buf)[:c.n])
+			st.traffic.addUp(n, c.raw)
+			if n != c.n && writeErr == nil {
+				writeErr = io.ErrShortWrite
+			}
 		}
 		putBuf(c.buf)
 	}
-	if cw, ok := target.(interface{ CloseWrite() error }); ok && !dead {
+	if cw, ok := target.(interface{ CloseWrite() error }); ok && writeErr == nil {
 		_ = cw.CloseWrite()
 	}
 }
@@ -518,20 +529,22 @@ func (st *tcpStream) spliceUp(l *lane) (handled bool, err error) {
 			putBuf(b)
 			return true, e
 		}
-		st.traffic.addUp(n, true)
-		if !st.push(chunk{buf: b, n: n}) {
+		if !st.push(chunk{buf: b, n: n, raw: true}) {
 			return true, errLaneGone
 		}
 	}
 	if l.rawSockLeft == 0 {
 		return true, nil
 	}
-	bar := make(chan struct{})
+	bar := make(chan error, 1)
 	if !st.push(chunk{barrier: bar}) {
 		return true, errLaneGone
 	}
 	select {
-	case <-bar:
+	case err := <-bar:
+		if err != nil {
+			return true, err
+		}
 	case <-st.l.done:
 		return true, errLaneGone
 	}
@@ -728,7 +741,15 @@ func (st *tcpStream) pumpRaw(target net.Conn, scan *recScan, fb *[]byte) error {
 					l.wmu.Unlock()
 					if inGhost || len(whole) >= rawMinDown {
 						werr = l.writeRawRecords(whole, nil)
-						st.traffic.addDown(len(whole), true)
+						if werr == nil {
+							// On re-entry the first record travels as DATA with GhostEnter.
+							lead := 0
+							if !inGhost {
+								lead = firstRecordLen(whole, nil)
+								st.traffic.addDown(lead, false)
+							}
+							st.traffic.addDown(len(whole)-lead, true)
+						}
 					} else {
 						werr = sendData(whole)
 					}
@@ -888,15 +909,23 @@ loop:
 	return l.writeFrame(frEnd, nil)
 }
 
-// readAuthHead reads up to len(h) bytes of the first client message with zero artificial timer wait:
-// over TLS 1.3, any genuine Miu v3 client writes authHead(52B)+pad(24..184B)+OPEN in a single record
-// (>= 83B plaintext), so any shorter record (< 52B) is immediately identified as a non-Miu probe and
-// handed off to Fallback without differential timing delay.
+// The auth prefix can span several TLS records. A complete short HTTP
+// request or HTTP/2 preface is ready for fallback without waiting for EOF.
 func readAuthHead(conn net.Conn, h []byte) (int, error) {
-	if _, isTLS := conn.(interface{ NetConn() net.Conn }); !isTLS {
-		return io.ReadFull(conn, h)
+	n := 0
+	for n < len(h) {
+		k, err := conn.Read(h[n:])
+		n += k
+		if err != nil || n == len(h) {
+			return n, err
+		}
+		line, _, complete := bytes.Cut(h[:n], []byte("\r\n"))
+		if bytes.HasPrefix(h[:n], []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")) ||
+			(complete && (bytes.HasSuffix(line, []byte(" HTTP/1.1")) || bytes.HasSuffix(line, []byte(" HTTP/1.0")))) {
+			break
+		}
 	}
-	return conn.Read(h)
+	return n, nil
 }
 
 func dialFallback(ctx context.Context, addr string) (net.Conn, error) {

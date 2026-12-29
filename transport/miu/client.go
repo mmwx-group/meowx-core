@@ -23,7 +23,6 @@ const (
 	defaultMinIdle   = 1
 	preauthLaneTTL   = 55 * time.Second
 	firstPayloadWait = 10 * time.Millisecond
-	replayLimit      = 64 << 10
 
 	// retireBulkBytes retires a lane cleanly once a single bulk stream has transferred at least this much,
 	// preventing anomalous "new TLS handshake right after a huge file download on the same socket" traces.
@@ -50,6 +49,8 @@ type ClientConfig struct {
 	MinIdle int
 	// MaxIdle caps the burst idle lane pool (default 32; swept down to 4 warm lanes after LaneIdle).
 	MaxIdle int
+	// DisableReuse dials each stream separately when the underlying route may change on each dial.
+	DisableReuse bool
 	// RawMode selects Ghost RAW behavior: RawAuto/RawBoth (default), RawDownOnly, or RawOff.
 	RawMode RawMode
 	// DisableRaw forces RawOff (kept for backward compatibility with mihomo and v2 callers).
@@ -207,13 +208,33 @@ func (c *Client) dial(ctx context.Context) (*lane, error) {
 		c.recordDialFailure(ctx)
 		return nil, err
 	}
+	// A custom dialer may return a lazy TLS client, or negotiate TLS 1.2.
+	// Finish the handshake before inspecting the negotiated version and exporter.
+	if hc, ok := conn.(interface{ HandshakeContext(context.Context) error }); ok {
+		if err := hc.HandshakeContext(ctx); err != nil {
+			conn.Close()
+			c.recordDialFailure(ctx)
+			return nil, err
+		}
+	}
+	ver, isTLS := tlsConnVersion(conn)
+	if isTLS && ver != tls.VersionTLS13 {
+		conn.Close()
+		c.recordDialFailure(ctx)
+		return nil, errors.New("miu: outer TLS 1.3 required")
+	}
+	ekm, exported := channelBindingForWrite(conn, time.Now())
+	if isTLS && !exported {
+		conn.Close()
+		c.recordDialFailure(ctx)
+		return nil, errors.New("miu: TLS exporter unavailable")
+	}
 	c.dialFails.Store(0)
 	c.backoffUntil.Store(0)
 
 	rawMode := resolveRawMode(c.cfg.RawMode, c.cfg.DisableRaw)
 	l := newLane(conn, false, rawMode)
 	l.client = c
-	ekm, _ := channelBindingForWrite(conn, time.Now())
 	hello, err := buildClientHello(c.cred, ekm, l.capFlags())
 	if err != nil {
 		conn.Close()
@@ -237,19 +258,33 @@ func (c *Client) ttl(l *lane, rank int) time.Duration {
 	if rank < warmLanes && d < warmLaneIdle {
 		d = warmLaneIdle
 	}
-	if peer := time.Duration(l.peerIdle.Load()) * time.Second; peer > 5*time.Second && peer-5*time.Second < d {
-		d = peer - 5*time.Second
+	if peer := time.Duration(l.peerIdle.Load()) * time.Second; peer > 0 {
+		margin := peer / 4
+		if margin > 5*time.Second {
+			margin = 5 * time.Second
+		}
+		if peer-margin < d {
+			d = peer - margin
+		}
 	}
 	if l.idleScale > 0 && d > 10*time.Second {
 		d = time.Duration(float64(d) * l.idleScale)
 	}
-	if rem := l.maxLife - time.Since(l.born); rem < d {
-		if rem <= 0 {
-			return 0
-		}
-		d = rem
-	}
 	return d
+}
+
+// Idle time starts at put, while the absolute lifetime starts at dial.
+func (c *Client) expiresAt(it idleLane, rank int) time.Time {
+	start := it.since
+	if it.l.unauthed.Load() {
+		// Returning an unopened stream does not restart the server handshake timer.
+		start = it.l.born
+	}
+	idleEnd := start.Add(c.ttl(it.l, rank))
+	if end := it.l.born.Add(it.l.maxLife); end.Before(idleEnd) {
+		return end
+	}
+	return idleEnd
 }
 
 func (c *Client) takeIdle(now time.Time) (*lane, bool) {
@@ -272,7 +307,7 @@ func (c *Client) takeIdle(now time.Time) (*lane, bool) {
 		if pending && it.l.unauthed.Load() {
 			pending = false // unread post-handshake TLS session tickets on a fresh pre-warmed lane
 		}
-		if now.Sub(it.since) < c.ttl(it.l, 0) && alive && !pending {
+		if now.Before(c.expiresAt(it, 0)) && alive && !pending {
 			it.l.resetStreamTaint()
 			return it.l, it.used
 		}
@@ -288,6 +323,10 @@ func (c *Client) get(ctx context.Context) (l *lane, pooled, used bool, err error
 		return nil, false, false, ErrClientClosed
 	}
 	c.mu.Unlock()
+	if c.cfg.DisableReuse {
+		l, err = c.dial(ctx)
+		return l, false, false, err
+	}
 	l, used = c.takeIdle(now)
 
 	c.mu.Lock()
@@ -328,7 +367,7 @@ func (c *Client) put(l *lane, used bool) {
 	if used {
 		l.streamCount.Add(1)
 	}
-	if l.retired() {
+	if c.cfg.DisableReuse || l.retired() {
 		l.close()
 		return
 	}
@@ -365,7 +404,7 @@ func (c *Client) armSweepLocked(now time.Time) {
 	}
 	earliest := time.Hour
 	for i, it := range c.idle {
-		rem := c.ttl(it.l, len(c.idle)-1-i) - now.Sub(it.since)
+		rem := c.expiresAt(it, len(c.idle)-1-i).Sub(now)
 		if rem < earliest {
 			earliest = rem
 		}
@@ -388,7 +427,7 @@ func (c *Client) sweep() {
 	keep := c.idle[:0]
 	var stale []*lane
 	for i, it := range c.idle {
-		if !it.l.retired() && now.Sub(it.since) < c.ttl(it.l, len(c.idle)-1-i) {
+		if !it.l.retired() && now.Before(c.expiresAt(it, len(c.idle)-1-i)) {
 			keep = append(keep, it)
 		} else {
 			stale = append(stale, it.l)

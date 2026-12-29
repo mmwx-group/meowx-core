@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 )
 
@@ -55,8 +56,17 @@ func (r *laneDataReader) Read(p []byte) (int, error) {
 }
 
 func (s *Server) serveUDP(ctx context.Context, l *lane, user string) error {
-	var pc net.PacketConn
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// The timeout can expire while ListenPacket is still opening the socket.
+	// Synchronize publication and close a late result without starting the pumps.
+	var mu sync.Mutex
+	var active net.PacketConn
 	timer := newActivityTimer(s.cfg.StreamTimeout, func() {
+		cancel()
+		mu.Lock()
+		pc := active
+		mu.Unlock()
 		if pc != nil {
 			_ = pc.Close()
 		}
@@ -95,12 +105,21 @@ func (s *Server) serveUDP(ctx context.Context, l *lane, user string) error {
 	if s.cfg.OnClose != nil {
 		defer func() { s.cfg.OnClose(access, traffic.snapshot()) }()
 	}
-	pc, err = s.cfg.ListenPacket(ctx)
+	pc, err := s.cfg.ListenPacket(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		s.logf("miu: UDP socket: %v", err)
 		return finish()
 	}
 	defer pc.Close()
+	mu.Lock()
+	active = pc
+	mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	var peer *net.UDPAddr
 	resolved := make(map[string]cachedUDPAddr)

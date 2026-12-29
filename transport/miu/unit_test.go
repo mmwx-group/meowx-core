@@ -268,35 +268,40 @@ func TestEndIsNotShaped(t *testing.T) {
 	}
 }
 
-func TestRecScanBidirectionalVerification(t *testing.T) {
-	rec := func(typ byte, body []byte) []byte {
-		return append([]byte{typ, 3, 3, byte(len(body) >> 8), byte(len(body))}, body...)
-	}
-	clientHello := func() []byte {
-		b := []byte{1, 0, 0, 45, 3, 3}
-		b = append(b, make([]byte, 32)...) // random
-		b = append(b, 0)                   // session id len
-		b = append(b, 0, 2, 0x13, 0x01)    // cipher suites
-		b = append(b, 1, 0)                // compression methods
-		b = append(b, 0, 0)                // extensions len
-		return b
-	}
-	serverHello := func(tls13, hrr bool) []byte {
-		b := []byte{2, 0, 0, 0, 3, 3}
-		if hrr {
-			b = append(b, hrrRandom[:]...)
-		} else {
-			b = append(b, make([]byte, 32)...)
-		}
-		b = append(b, 0, 0x13, 0x01, 0)
-		ext := []byte{0, 0x33, 0, 2, 0, 0x1d}
-		if tls13 {
-			ext = append(ext, 0, 0x2b, 0, 2, 3, 4)
-		}
-		return append(append(b, byte(len(ext)>>8), byte(len(ext))), ext...)
-	}
+func scanTestRecord(typ byte, body []byte) []byte {
+	return append([]byte{typ, 3, 3, byte(len(body) >> 8), byte(len(body))}, body...)
+}
 
-	down13 := bytes.Join([][]byte{rec(0x16, serverHello(true, false)), rec(0x14, []byte{1}), rec(0x17, make([]byte, 100))}, nil)
+func scanTestClientHello() []byte {
+	b := []byte{1, 0, 0, 0, 3, 3}
+	b = append(b, make([]byte, 32)...)          // random
+	b = append(b, 0)                            // session id len
+	b = append(b, 0, 2, 0x13, 0x01)             // cipher suites
+	b = append(b, 1, 0)                         // compression methods
+	b = append(b, 0, 7, 0, 0x2b, 0, 3, 2, 3, 4) // supported_versions
+	b[3] = byte(len(b) - 4)
+	return b
+}
+
+func scanTestServerHello(tls13, hrr bool) []byte {
+	b := []byte{2, 0, 0, 0, 3, 3}
+	if hrr {
+		b = append(b, hrrRandom[:]...)
+	} else {
+		b = append(b, make([]byte, 32)...)
+	}
+	b = append(b, 0, 0x13, 0x01, 0)
+	ext := []byte{0, 0x33, 0, 2, 0, 0x1d}
+	if tls13 {
+		ext = append(ext, 0, 0x2b, 0, 2, 3, 4)
+	}
+	b = append(append(b, byte(len(ext)>>8), byte(len(ext))), ext...)
+	b[3] = byte(len(b) - 4)
+	return b
+}
+
+func TestRecScanBidirectionalVerification(t *testing.T) {
+	down13 := bytes.Join([][]byte{scanTestRecord(0x16, scanTestServerHello(true, false)), scanTestRecord(0x14, []byte{1}), scanTestRecord(0x17, make([]byte, 100))}, nil)
 
 	// Without a valid ClientHello on uplink, a server sending fake ServerHello MUST NOT trigger Ghost RAW!
 	stNoCH := &streamState{}
@@ -309,7 +314,7 @@ func TestRecScanBidirectionalVerification(t *testing.T) {
 	stHRR := &streamState{}
 	stHRR.clientHello.Store(true)
 	sHRR := &recScan{st: stHRR}
-	if sHRR.feed(bytes.Join([][]byte{rec(0x16, serverHello(true, true)), rec(0x17, make([]byte, 32))}, nil)) {
+	if sHRR.feed(bytes.Join([][]byte{scanTestRecord(0x16, scanTestServerHello(true, true)), scanTestRecord(0x17, make([]byte, 32))}, nil)) {
 		t.Fatal("switched to raw on HelloRetryRequest")
 	}
 
@@ -317,7 +322,7 @@ func TestRecScanBidirectionalVerification(t *testing.T) {
 	for _, chunk := range []int{1, 3, 7, 64, len(down13)} {
 		st := &streamState{}
 		upSniff := &recScan{st: st, checkCH: true}
-		upSniff.feedUplinkSniff(rec(0x16, clientHello()))
+		upSniff.feedUplinkSniff(scanTestRecord(0x16, scanTestClientHello()))
 		if !st.clientHello.Load() {
 			t.Fatal("valid ClientHello rejected")
 		}
@@ -337,7 +342,7 @@ func TestRecScanBidirectionalVerification(t *testing.T) {
 
 	s12 := &recScan{st: &streamState{}}
 	s12.st.clientHello.Store(true)
-	if s12.feed(bytes.Join([][]byte{rec(0x16, serverHello(false, false)), rec(0x14, []byte{1}), rec(0x17, make([]byte, 100))}, nil)) {
+	if s12.feed(bytes.Join([][]byte{scanTestRecord(0x16, scanTestServerHello(false, false)), scanTestRecord(0x14, []byte{1}), scanTestRecord(0x17, make([]byte, 100))}, nil)) {
 		t.Fatal("switched on TLS 1.2")
 	}
 }
@@ -489,7 +494,7 @@ func TestRecScanFollow(t *testing.T) {
 	}
 	var stream []byte
 	var ends []int
-	for _, n := range []int{0, 1, 4, 17, 300, 16401, 5, 16640, 2, 999} {
+	for _, n := range []int{17, 18, 19, 24, 300, 16401, 64, 16640, 32, 999} {
 		stream = append(stream, rec(n)...)
 		ends = append(ends, len(stream))
 	}
@@ -540,17 +545,17 @@ func TestRecScanFollow(t *testing.T) {
 	if s.remaining() != 3 {
 		t.Fatalf("remaining in a header: %d", s.remaining())
 	}
-	s.walk([]byte{3, 0, 10, 1, 2})
-	if s.remaining() != 8 || s.atBoundary() {
+	s.walk([]byte{3, 0, 17, 1, 2})
+	if s.remaining() != 15 || s.atBoundary() {
 		t.Fatalf("remaining in a body: %d", s.remaining())
 	}
 	probe := s.clone()
-	probe.walk(make([]byte, 8))
-	if !probe.atBoundary() || s.remaining() != 8 {
+	probe.walk(make([]byte, 15))
+	if !probe.atBoundary() || s.remaining() != 15 {
 		t.Fatal("clone is not independent")
 	}
 
-	s.walk(make([]byte, 8))
+	s.walk(make([]byte, 15))
 	s.walk([]byte("GET / HTTP/1.1\r\n"))
 	if !s.lost || s.dead {
 		t.Fatalf("lost %v dead %v", s.lost, s.dead)

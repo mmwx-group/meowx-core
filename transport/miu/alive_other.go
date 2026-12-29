@@ -4,6 +4,6 @@ package miu
 
 import "net"
 
-// connAlive cannot peek on this platform: every idle lane is assumed alive, and a dead one is caught by
-// the replay of the stream that runs into it.
+// This platform cannot check idle sockets without consuming data. The stream
+// may retry an empty OPEN, but never replays application data.
 func connAlive(net.Conn) (alive, pending bool) { return true, false }

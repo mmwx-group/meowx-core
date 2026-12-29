@@ -5,6 +5,7 @@ import (
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/hub/route"
 	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/mihomo/tunnel"
 )
 
 type Option func(*config.Config)
@@ -53,6 +54,12 @@ func WithSecret(secret string) Option {
 
 // ApplyConfig dispatch configure to all parts include ExternalController
 func ApplyConfig(cfg *config.Config) {
+	// 控制接口也能通过 PATCH /configs 开端口，独立程序首次启动时一起延后。
+	if executor.StandaloneInbound && tunnel.Status() != tunnel.Running {
+		executor.ApplyConfig(cfg, true)
+		applyRoute(cfg)
+		return
+	}
 	applyRoute(cfg)
 	executor.ApplyConfig(cfg, true)
 }

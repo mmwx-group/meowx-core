@@ -82,7 +82,7 @@ func ParseWithBytes(buf []byte) (*config.Config, error) {
 }
 
 // StandaloneInbound 内核作为独立程序运行（OpenWrt 等，由 main 打开）时，照官方 mihomo 由 ApplyConfig 启动
-// 监听端口与 TUN。Bettbox 的 Flutter 客户端经库接口自己起监听，所以下面那两行被注释掉了，缺省保持关闭。
+// 监听端口与 TUN。Flutter 客户端经库接口自己起监听，缺省保持关闭。
 var StandaloneInbound bool
 
 // ApplyConfig dispatch configure to all parts without ExternalController
@@ -91,6 +91,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	defer mux.Unlock()
 	log.SetLevel(cfg.General.LogLevel)
 
+	reloading := tunnel.Status() == tunnel.Running
 	tunnel.OnSuspend()
 
 	ca.ResetCertificate()
@@ -111,14 +112,10 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateGeneral(cfg.General, true)
 	updateDNS(cfg.DNS, cfg.General.IPv6)
 	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
-	// updateListeners(cfg.General, cfg.Listeners, force)
-	// updateTun(cfg.General) // tun should not care "force"
-	if StandaloneInbound {
-		updateListeners(cfg.General, cfg.Listeners, force)
-		updateTun(cfg.General)
+	// 重载时先撤销旧入口，避免恢复转发后旧端口仍能使用新配置。
+	if reloading {
+		updateInbounds(cfg, force)
 	}
-	updateIPTables(cfg)
-	updateTunnels(cfg.Tunnels)
 
 	tunnel.OnInnerLoading()
 
@@ -129,6 +126,10 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	panelrt.OnConfigApplied() // 代理集加载完，节点的 server 集合再取一次
 	runtime.GC()
 	tunnel.OnRunning()
+	// 首次启动时 Inner 只允许内核自用流量。提前监听会让首个 SOCKS 请求握手后被关闭。
+	if !reloading {
+		updateInbounds(cfg, force)
+	}
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
@@ -193,6 +194,21 @@ func GetGeneral() *config.General {
 	}
 
 	return general
+}
+
+func updateInbounds(cfg *config.Config, force bool) {
+	// 规则集初始化需要内部解析器，但不需要先开放对外的 DNS 端口。
+	if c := cfg.DNS; c.Enable {
+		lc := inbound.NewListenConfig()
+		lc.SetRouteMark(c.ListenRoutingMark)
+		dns.ReCreateServer(c.Listen, lc, resolver.DefaultService)
+	}
+	if StandaloneInbound {
+		updateListeners(cfg.General, cfg.Listeners, force)
+		updateTun(cfg.General)
+	}
+	updateIPTables(cfg)
+	updateTunnels(cfg.Tunnels)
 }
 
 func updateListeners(general *config.General, listeners map[string]C.InboundListener, force bool) {
@@ -310,10 +326,6 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 	} else {
 		resolver.DirectHostResolver = r.Resolver
 	}
-
-	lc := inbound.NewListenConfig()
-	lc.SetRouteMark(c.ListenRoutingMark)
-	dns.ReCreateServer(c.Listen, lc, s)
 }
 
 func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {

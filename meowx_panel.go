@@ -181,7 +181,7 @@ func panelMain(args []string) int {
 	}
 	panelBypassProxy()
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: meowx-core panel login <link> | status | profile | subscriptions | firewall | report | logout | po0 … | ggy … | akile … | mesh … | speedtest-grant <payload_hash> | realtime-config | extras [<config.yaml>] | local-rules preview|sync|list …")
+		fmt.Fprintln(os.Stderr, "usage: meowx-core panel login <link> | status | profile | subscriptions | firewall | report | logout | po0 … | ggy … | akile … | mkcloud … | mesh … | speedtest-grant <payload_hash> | realtime-config | extras [<config.yaml>] | local-rules preview|sync|list …")
 		return 2
 	}
 	var out any
@@ -197,6 +197,8 @@ func panelMain(args []string) int {
 		out, err = panelStatus()
 	case "profile":
 		out, err = panelProfile()
+	case "subscription-fetch":
+		return subscriptionFetch(args[1:], os.Stdin, os.Stdout, panelHTTP)
 	case "subscriptions":
 		out, err = panelSubscriptions()
 	case "firewall":
@@ -207,6 +209,8 @@ func panelMain(args []string) int {
 		out, err = po0Main(args[1:])
 	case "ggy":
 		out, err = ggyMain(args[1:])
+	case "mkcloud":
+		out, err = mkcloudMain(args[1:], os.Stdin)
 	case "akile":
 		out, err = akileMain(args[1:])
 	case "mesh":

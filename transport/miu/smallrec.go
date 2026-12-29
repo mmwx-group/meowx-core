@@ -1,22 +1,22 @@
 package miu
 
-import (
-	"math/rand"
-	"sort"
-)
+import "sort"
 
-// Small records. Everything the lanes send outside the shaped packets — END and RESET, ServerSettings,
-// the record announcing a raw segment, a short DATA — would otherwise have a length that is a fixed
-// function of what it carries: END alone is always 20 bytes on the wire, a DATA holding a small inner
-// record always 20 bytes longer than that record. Real HTTPS has small records too (HTTP/2 control
-// frames and headers), with their own lengths. A small record is padded to a length drawn from those
-// (smallUp for the client, smallDown for the server), at or above what it needs.
+// Small records. Control frames and tail chunks shorter than smallLimit on the wire (END, RESET,
+// GhostExit, ServerCaps, short raw-phase fallbacks, and short UDP packets) receive a leading PAD frame
+// bringing their TLS record length to one drawn from real HTTPS traffic matching the outer ALPN
+// (HTTP/2 vs HTTP/1.1). Connection-once outliers (such as Chrome's 87-byte HTTP/2 connection preface)
+// are excluded so mid-stream records never mimic connection-opening frames.
 
-// recordOverhead is what TLS 1.3 adds to the plaintext of a record: the content type and the AEAD tag.
+// recordOverhead is what TLS 1.3 adds to the plaintext of a record: 1-byte content type + 16-byte tag.
 const recordOverhead = 17
 
-// smallLimit: records that would be shorter than this (on the wire, the length field) get padded.
+// smallLimit: records shorter than this on the wire (the 2-byte TLS record length field) get padded.
 const smallLimit = 300
+
+// maxGhostOuterRecord bounds any outer TLS record emitted while a direction is in Ghost RAW, so the
+// receiver only ever runs Trial-AEAD on small records and forwards bulk records with zero decryption.
+const maxGhostOuterRecord = 320
 
 type smallLen struct{ n, count uint16 }
 
@@ -36,10 +36,16 @@ func newLengthSampler(t []smallLen) *lengthSampler {
 	return s
 }
 
-var samplerUp, samplerDown = newLengthSampler(smallUp), newLengthSampler(smallDown)
+var (
+	samplerUpH2   = newLengthSampler(smallUpH2)
+	samplerDownH2 = newLengthSampler(smallDownH2)
+	samplerUpH1   = newLengthSampler(smallUpH1)
+	samplerDownH1 = newLengthSampler(smallDownH1)
+)
 
 // pick draws a length from the distribution conditioned on being at least min; 0 when none is.
-func (s *lengthSampler) pick(min int) int {
+// Uses the caller's lock-free CSPRNG-seeded morphRng (zero math/rand global lock contention).
+func (s *lengthSampler) pick(r *morphRng, min int) int {
 	i := sort.SearchInts(s.lens, min)
 	if i == len(s.lens) {
 		return 0
@@ -48,39 +54,62 @@ func (s *lengthSampler) pick(min int) int {
 	if i > 0 {
 		base = s.cum[i-1]
 	}
-	r := base + rand.Intn(s.cum[len(s.cum)-1]-base)
-	return s.lens[sort.SearchInts(s.cum, r+1)]
+	span := s.cum[len(s.cum)-1] - base
+	var off int
+	if r != nil {
+		off = r.intn(span)
+	} else {
+		off = fastRandIntn(span)
+	}
+	return s.lens[sort.SearchInts(s.cum, base+off+1)]
 }
 
-var padZeros [smallLimit]byte
+var padZeros [maxPlain]byte
+
+func (l *lane) smallSampler() *lengthSampler {
+	if l.alpnH2 {
+		if l.server {
+			return samplerDownH2
+		}
+		return samplerUpH2
+	}
+	if l.server {
+		return samplerDownH1
+	}
+	return samplerUpH1
+}
 
 // padSmall returns frames preceded by a PAD frame that brings the record — the pending prefix, if any,
-// and frames — to a length drawn from real small records. Records that are not small stay as they are.
-// PAD goes first, after the prefix: END has to stay the last byte of its direction and RAW the last
-// frame of its record. Caller holds wmu.
+// and frames — to a length drawn from real small records for this lane's ALPN. Records >= smallLimit
+// stay as they are. PAD goes first, after the prefix: END has to stay the last byte of its direction
+// and GhostEnter the last frame of its record. Reuses l.wbuf to avoid per-packet heap allocations.
+// Caller holds wmu.
 func (l *lane) padSmall(frames []byte) []byte {
 	have := len(l.prefix) + len(frames) + recordOverhead
 	if have >= smallLimit {
 		return frames
 	}
-	s := samplerUp
-	if l.server {
-		s = samplerDown
-	}
+	s := l.smallSampler()
 	want := 0
 	for tries := 0; tries < 4; tries++ {
-		// A PAD frame takes at least its 3-byte header: a length 1 or 2 bytes above have cannot be met.
-		if w := s.pick(have); w == have || w >= have+frameHead {
+		if w := s.pick(&l.rng, have); w == have || w >= have+frameHead {
 			want = w
 			break
 		}
 	}
 	if want == 0 {
-		want = s.pick(have + frameHead)
+		want = s.pick(&l.rng, have+frameHead)
 	}
 	if want <= have {
 		return frames
 	}
-	out := appendFrame(make([]byte, 0, want-recordOverhead-len(l.prefix)), frPad, padZeros[:want-have-frameHead])
-	return append(out, frames...)
+	padLen := want - have - frameHead
+	need := frameHead + padLen + len(frames)
+	if cap(l.sbuf) < need {
+		l.sbuf = make([]byte, 0, maxInt(need, 512))
+	}
+	out := appendFrame(l.sbuf[:0], frPad, padZeros[:padLen])
+	out = append(out, frames...)
+	l.sbuf = out
+	return out
 }

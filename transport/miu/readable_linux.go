@@ -1,13 +1,16 @@
 package miu
 
 import (
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 )
 
 // segmentedCopy enables the "declare what is buffered, then copy exactly that" downlink of the server.
 // On Linux the copy between two TCP connections is a splice, so the bytes never enter user space.
-var segmentedCopy = true
+var segmentedCopy atomic.Bool
+
+func init() { segmentedCopy.Store(true) }
 
 // canSegment tells whether readable works on this platform.
 const canSegment = true

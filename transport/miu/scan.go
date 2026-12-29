@@ -1,55 +1,89 @@
 package miu
 
-import "sync/atomic"
+import (
+	"bytes"
+	"encoding/binary"
+	"sync/atomic"
+)
 
-// streamState is what the two directions of one stream share.
+// RFC 8446 §4.1.3 SHA-256("HelloRetryRequest") magic ServerHello.random value.
+var hrrRandom = [32]byte{
+	0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11,
+	0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+	0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
+	0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+}
+
+// streamState is shared atomically between the two directions of one stream.
+// Ghost RAW is permitted ONLY after BOTH a valid inner ClientHello on the uplink AND a valid non-HRR
+// TLS 1.3 ServerHello on the downlink have been verified — preventing a malicious plaintext server from
+// forging a ServerHello to strip outer TLS encryption on the downlink.
 type streamState struct {
-	// tls13 is set once the inner handshake's ServerHello has selected TLS 1.3.
-	tls13 atomic.Bool
+	clientHello   atomic.Bool
+	serverHello13 atomic.Bool
 }
 
-// recScan follows the inner TLS record boundaries along one direction of a stream. It notes whether the
-// ServerHello selects TLS 1.3 and, once that is known, reports the first application_data record header
-// seen on a record boundary: from there on the direction may use raw segments. The condition is the one
-// XTLS-Vision uses to switch to direct copy, but boundaries are tracked over the byte stream, so no
-// single read has to line up with a record.
-//
-// A sending side keeps following the boundaries in the raw phase (follow): a raw segment may only hold
-// whole inner records. The bytes on the wire are outer records and raw bytes in turn, and the raw bytes
-// are inner records; a segment that stopped inside an inner record would put the next outer record in
-// the middle of it, and the wire would no longer read as a sequence of TLS records.
+func (s *streamState) isTLS13() bool {
+	return s.clientHello.Load() && s.serverHello13.Load()
+}
+
+// recScan follows inner TLS record boundaries along one direction of a stream.
 type recScan struct {
-	st   *streamState
-	hdr  []byte
-	need int
-	sh   []byte
-	inSH bool
-	seen int
-	dead bool
-	// ready latches the result: once true, feed keeps returning true.
-	ready bool
-	// follow keeps the boundaries tracked after ready (the sending side of a direction).
-	follow bool
-	// lost: after ready the bytes stopped parsing as TLS records, so boundaries are no longer known.
-	lost bool
+	st       *streamState
+	hdr      []byte
+	need     int
+	hs       []byte // partial handshake message across consecutive handshake records
+	inHS     bool
+	seen     int
+	dead     bool
+	ready    bool
+	follow   bool
+	lost     bool
+	checkCH  bool // uplink: first handshake message must be a ClientHello
+	sawFirst bool
 }
 
-// feed consumes the next bytes of the direction and reports whether raw segments may start after them.
-func (s *recScan) feed(b []byte) bool {
-	if s.ready && !s.follow {
-		return true
+func (s *recScan) stopSniffing() {
+	s.dead = true
+	s.hs = nil
+}
+
+// feedUplinkSniff inspects only the beginning of the server's uplink to verify an inner TLS ClientHello.
+func (s *recScan) feedUplinkSniff(b []byte) {
+	if s.dead || s.st.clientHello.Load() {
+		return
 	}
-	if s.dead {
+	n := minInt(len(b), sniffLimit-s.seen)
+	s.seen += n
+	s.walk(b[:n])
+	if s.seen == sniffLimit && !s.st.clientHello.Load() {
+		s.stopSniffing()
+	}
+}
+
+// feed consumes the next bytes of the direction and reports whether Ghost RAW may start after them.
+func (s *recScan) feed(b []byte) bool {
+	if s.dead || s.lost {
 		return false
 	}
 	if !s.ready {
-		if s.seen += len(b); s.seen > sniffLimit {
-			s.dead = true
+		// The budget applies only to detection. If the header is found
+		// inside the prefix, keep tracking records through the whole read.
+		n := minInt(len(b), sniffLimit-s.seen)
+		s.seen += n
+		s.walk(b[:n])
+		if !s.ready {
+			if s.seen == sniffLimit {
+				s.stopSniffing()
+			}
 			return false
 		}
+		b = b[n:]
 	}
-	s.walk(b)
-	return s.ready
+	if s.follow && len(b) != 0 {
+		s.walk(b)
+	}
+	return !s.lost
 }
 
 // walk advances over b and returns the offsets in b just past the first and the last inner record that
@@ -66,18 +100,15 @@ func (s *recScan) walk(b []byte) (first, last int) {
 	for off < len(b) && !s.dead && !s.lost {
 		if s.need > 0 {
 			k := minInt(s.need, len(b)-off)
-			if s.inSH {
-				s.sh = append(s.sh, b[off:off+k]...)
+			if s.inHS {
+				s.hs = append(s.hs, b[off:off+k]...)
 			}
 			s.need -= k
 			off += k
 			if s.need == 0 {
-				if s.inSH {
-					s.inSH = false
-					if isTLS13ServerHello(s.sh) {
-						s.st.tls13.Store(true)
-					}
-					s.sh = nil
+				if s.inHS {
+					s.inHS = false
+					s.finishHandshakeRecord()
 				}
 				ended()
 			}
@@ -89,24 +120,39 @@ func (s *recScan) walk(b []byte) (first, last int) {
 		if len(s.hdr) < 5 {
 			break
 		}
-		typ := s.hdr[0]
-		if s.hdr[1] != 3 || typ < 0x14 || typ > 0x17 {
-			if s.ready {
+		typ, maj, minVer := s.hdr[0], s.hdr[1], s.hdr[2]
+		recLen := int(s.hdr[3])<<8 | int(s.hdr[4])
+		// Match the receive-side TLSCiphertext bounds, including the first
+		// application record that triggers the switch.
+		ciphertext := typ == 0x17 && maj == 3 && minVer == 3 && recLen >= recordOverhead && recLen <= maxInnerRecord
+		if s.ready {
+			if !ciphertext {
 				s.lost = true
-			} else {
-				s.dead = true // not TLS
+				break
 			}
-			break
+		} else {
+			if maj != 3 || minVer < 1 || minVer > 3 || typ < 0x14 || typ > 0x17 ||
+				(typ == 0x17 && !ciphertext) || (typ != 0x17 && (recLen == 0 || recLen > maxPlain)) {
+				s.stopSniffing()
+				break
+			}
+			// A partial handshake cannot span a CCS, alert or application record.
+			if typ != 0x16 && (len(s.hs) != 0 || (s.checkCH && !s.sawFirst)) {
+				s.stopSniffing()
+				break
+			}
+			s.sawFirst = true
 		}
-		if typ == 0x17 && s.st.tls13.Load() {
+		if ciphertext && !s.ready && s.st.isTLS13() {
 			s.ready = true
 		}
-		s.need = int(s.hdr[3])<<8 | int(s.hdr[4])
-		s.inSH = typ == 0x16 && !s.ready && !s.st.tls13.Load()
-		s.hdr = s.hdr[:0]
-		if s.need == 0 {
-			ended()
+		s.need = recLen
+		if s.checkCH {
+			s.inHS = typ == 0x16 && !s.st.clientHello.Load()
+		} else {
+			s.inHS = typ == 0x16 && !s.ready && !s.st.serverHello13.Load()
 		}
+		s.hdr = s.hdr[:0]
 	}
 	return first, last
 }
@@ -114,8 +160,7 @@ func (s *recScan) walk(b []byte) (first, last int) {
 // atBoundary reports whether the bytes walked so far end on an inner record boundary.
 func (s *recScan) atBoundary() bool { return s.need == 0 && len(s.hdr) == 0 }
 
-// remaining is how many more bytes complete what the walk is in the middle of: the current record, or
-// the record header when that is not complete yet (the record itself then needs more).
+// remaining is how many more bytes complete what the walk is in the middle of.
 func (s *recScan) remaining() int {
 	if s.need > 0 {
 		return s.need
@@ -127,36 +172,143 @@ func (s *recScan) remaining() int {
 func (s *recScan) clone() recScan {
 	c := *s
 	c.hdr = append([]byte(nil), s.hdr...)
-	c.sh = append([]byte(nil), s.sh...)
+	c.hs = append([]byte(nil), s.hs...)
+	// A speculative read must not publish a handshake to the live stream.
+	// Once ready, walk only checks record headers and never updates st.
+	if !s.ready {
+		c.st = &streamState{}
+		c.st.clientHello.Store(s.st.clientHello.Load())
+		c.st.serverHello13.Store(s.st.serverHello13.Load())
+	}
 	return c
 }
 
-// isTLS13ServerHello reports whether b is a ServerHello handshake message whose supported_versions
-// extension selects 0x0304.
-func isTLS13ServerHello(b []byte) bool {
-	if len(b) < 4+2+32+1 || b[0] != 2 {
+// Handshake messages have their own type and uint24 length. The header
+// itself may straddle records. Only inspect a complete message, never
+// borrowing bytes from the next one for a truncated field.
+func (s *recScan) finishHandshakeRecord() {
+	expected := byte(2)
+	if s.checkCH {
+		expected = 1
+	}
+	if len(s.hs) == 0 || s.hs[0] != expected {
+		s.stopSniffing()
+		return
+	}
+	if len(s.hs) < 4 {
+		return
+	}
+	n := 4 + (int(s.hs[1]) << 16) + (int(s.hs[2]) << 8) + int(s.hs[3])
+	if n > sniffLimit {
+		s.stopSniffing()
+		return
+	}
+	if n > len(s.hs) {
+		return
+	}
+	msg, trailing := s.hs[:n], len(s.hs)-n
+	s.hs = nil
+	if s.checkCH {
+		if !isTLSClientHello(msg) {
+			s.stopSniffing()
+			return
+		}
+		s.st.clientHello.Store(true)
+		return
+	}
+	if !validTLS13ServerHello(msg) {
+		s.stopSniffing()
+		return
+	}
+	if bytes.Equal(msg[6:38], hrrRandom[:]) {
+		// A retry ends this flight. Wait for the final ServerHello after the client responds.
+		if trailing != 0 {
+			s.stopSniffing()
+		}
+		return
+	}
+	s.st.serverHello13.Store(true)
+}
+
+// helloFields returns the fields after legacy_session_id for one complete Hello.
+func helloFields(b []byte, typ byte) []byte {
+	if len(b) < 39 || b[0] != typ || b[4] != 3 || b[5] != 3 {
+		return nil
+	}
+	sid := int(b[38])
+	if sid > 32 || len(b) < 39+sid {
+		return nil
+	}
+	return b[39+sid:]
+}
+
+func isTLSClientHello(b []byte) bool {
+	p := helloFields(b, 1)
+	if len(p) < 2 {
 		return false
 	}
-	p := b[4+2+32:]
-	sid := int(p[0])
-	if len(p) < 1+sid+3+2 {
+	csLen := int(binary.BigEndian.Uint16(p))
+	if csLen < 2 || csLen%2 != 0 || len(p) < 2+csLen+2 {
 		return false
 	}
-	p = p[1+sid+3:]
-	n := int(p[0])<<8 | int(p[1])
-	if p = p[2:]; n < len(p) {
-		p = p[:n]
+	p = p[2+csLen:]
+	if p[0] != 1 || p[1] != 0 { // TLS 1.3 legacy_compression_methods
+		return false
 	}
-	for len(p) >= 4 {
-		typ := int(p[0])<<8 | int(p[1])
-		l := int(p[2])<<8 | int(p[3])
-		if len(p) < 4+l {
+	return len(p) == 2 || validHelloExtensions(p[2:], false)
+}
+
+// A HelloRetryRequest has the same structure and version as a ServerHello.
+// The caller distinguishes the two by ServerHello.random.
+func validTLS13ServerHello(b []byte) bool {
+	p := helloFields(b, 2)
+	return len(p) >= 3 && p[2] == 0 && validHelloExtensions(p[3:], true)
+}
+
+func validHelloExtensions(p []byte, server bool) bool {
+	if len(p) < 2 || int(binary.BigEndian.Uint16(p)) != len(p)-2 {
+		return false
+	}
+	hasVersion := false
+	for p = p[2:]; len(p) != 0; {
+		if len(p) < 4 {
 			return false
 		}
-		if typ == 0x002b && l == 2 && p[4] == 3 && p[5] == 4 {
-			return true
+		typ := binary.BigEndian.Uint16(p)
+		n := int(binary.BigEndian.Uint16(p[2:]))
+		if len(p) < 4+n {
+			return false
 		}
-		p = p[4+l:]
+		if typ == 0x002b { // supported_versions
+			if hasVersion {
+				return false
+			}
+			if server {
+				if n != 2 || p[4] != 3 || p[5] != 4 {
+					return false
+				}
+			} else if n < 3 || n%2 != 1 || int(p[4]) != n-1 {
+				return false
+			}
+			hasVersion = true
+		}
+		p = p[4+n:]
 	}
-	return false
+	return !server || hasVersion
+}
+
+// looksLikeInnerTLS13Alert reports whether b is a single complete small encrypted TLS 1.3 record
+// (24..300B, covering both standard 24B encrypted alerts and RFC 8446 record-padded alerts).
+// When an on-path censor flips bits in a Ghost RAW record, the inner TLS stack emits this alert
+// immediately before closing; detecting it lets Miu tear down the outer TCP connection just as
+// single-layer TLS 1.3 would.
+func looksLikeInnerTLS13Alert(b []byte) bool {
+	if len(b) < 24 || len(b) > 300 {
+		return false
+	}
+	if b[0] != 0x17 || b[1] != 0x03 || b[2] != 0x03 {
+		return false
+	}
+	recLen := int(b[3])<<8 | int(b[4])
+	return 5+recLen == len(b)
 }

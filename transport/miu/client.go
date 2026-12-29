@@ -4,37 +4,33 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"fmt"
-	mrand "math/rand"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	// How long an idle lane stays in the pool. The warmLanes most recently returned ones are kept for
-	// warmLaneIdle (two clicks are often more than half a minute apart, and an empty pool means another
-	// handshake; idle lanes send no heartbeats, so keeping a few costs next to nothing), the others are
-	// closed after defaultLaneIdle. Neither exceeds what the server announced minus 5s.
-	defaultLaneIdle = 30 * time.Second
+	// Idle lane retention and pool sizing: steady-state 4 warm lanes across click gaps, burst pool
+	// swept after 20s to avoid AnyTLS/v2 long-lived oversized socket anomalies.
+	defaultLaneIdle = 20 * time.Second
 	warmLaneIdle    = 120 * time.Second
-	warmLanes       = 8
-	// abortDrain is how long an aborted stream waits for the server's END before giving the lane up.
-	abortDrain = 3 * time.Second
-	// Only when two streams are opened within laneBurstWindow is the pool topped up to minIdle lanes in
-	// the background: an occasional background connection is not worth extra handshakes.
-	laneBurstWindow = 10 * time.Second
-	defaultMinIdle  = 1
+	warmLanes       = 4
 	maxIdleLanes    = 32
-	// preauthLaneTTL is how long a lane that has not been used yet (and so has not sent its header) waits
-	// in the pool: under the server's 60 s handshake timeout, jittered down to 80% per lane.
-	preauthLaneTTL = 55 * time.Second
-	// firstPayloadWait is how long a new stream waits for the application's first bytes, so that they
-	// leave in the same packet as OPEN.
+
+	abortDrain       = 3 * time.Second
+	laneBurstWindow  = 10 * time.Second
+	defaultMinIdle   = 1
+	preauthLaneTTL   = 55 * time.Second
 	firstPayloadWait = 10 * time.Millisecond
-	// replayLimit: a stream that hit a dead pooled lane is replayed on a fresh one only while it has
-	// sent no more than this much and has not received anything.
-	replayLimit = 64 << 10
+
+	// retireBulkBytes retires a lane cleanly once a single bulk stream has transferred at least this much,
+	// preventing anomalous "new TLS handshake right after a huge file download on the same socket" traces.
+	retireBulkBytes = 16 << 20
+
+	// Randomized reconnect backoff bounds after active RST / handshake failure.
+	dialBackoffBase = 100 * time.Millisecond
+	dialBackoffMax  = 1600 * time.Millisecond
 )
 
 // ErrClientClosed is returned by a Client that has been closed.
@@ -42,50 +38,52 @@ var ErrClientClosed = errors.New("miu: client closed")
 
 // ClientConfig configures a Client. PSK and Dial are required.
 type ClientConfig struct {
-	// PSK is the pre-shared key, used as a string exactly as the server has it.
+	// PSK is the pre-shared key, used as a UTF-8 string (surrounding whitespace trimmed) matching the server.
 	PSK string
-	// PaddingScheme overrides the PSK-derived initial scheme when non-empty.
-	PaddingScheme string
-	// Dial opens a connection to the server and completes the outer TLS handshake on it. Raw segments
-	// are available when the result is a *crypto/tls.Conn (or a uTLS connection) sitting directly on
-	// the TCP connection. See TLSDialer.
+	// Dial opens a connection to the server and completes the outer handshake on it. Ghost RAW is enabled
+	// automatically when the returned connection is a TLS 1.3 connection sitting directly on TCP.
 	Dial func(ctx context.Context) (net.Conn, error)
-	// LaneIdle is how long an idle lane beyond the newest four is kept (default 30s).
+	// LaneIdle is how long idle lanes beyond the newest four are kept (default 20s).
 	LaneIdle time.Duration
-	// MinIdle is how many idle lanes are kept warm while streams are being opened in a row (default 2).
+	// MinIdle is how many idle lanes are kept warm during back-to-back bursts (default 1).
 	MinIdle int
-	// DisableRaw turns raw segments off: the client declares raw=0 and never sends any.
+	// MaxIdle caps the burst idle lane pool (default 32; swept down to 4 warm lanes after LaneIdle).
+	MaxIdle int
+	// DisableReuse dials each stream separately when the underlying route may change on each dial.
+	DisableReuse bool
+	// RawMode selects Ghost RAW behavior: RawAuto/RawBoth (default), RawDownOnly, or RawOff.
+	RawMode RawMode
+	// DisableRaw forces RawOff (kept for backward compatibility with mihomo and v2 callers).
 	DisableRaw bool
+	// StrictRawAbort unconditionally tears down any outer TCP connection whose stream entered Ghost
+	// RAW and was aborted mid-stream, even without an inner TLS alert. Default false preserves warm
+	// lane reuse on normal user range-request cancels while tearing down immediately on inner alerts.
+	StrictRawAbort bool
 }
 
-// Client opens streams to one server over a pool of lanes.
+// Client opens streams to one server over a bounded, lifecycle-managed pool of lanes.
 type Client struct {
-	cfg   ClientConfig
-	token [32]byte
+	cfg  ClientConfig
+	cred userCred
 
-	paddingMu sync.RWMutex
-	padding   *paddingScheme
-	// derived: padding is the PSK-derived scheme (nothing configured, nothing pushed by the server), so
-	// each lane draws its own scheme from that family.
-	derived bool
-
-	mu       sync.Mutex
-	idle     []idleLane
-	pending  int
-	lastOpen time.Time
-	closed   bool
+	mu           sync.Mutex
+	idle         []idleLane
+	pending      int
+	lastOpen     time.Time
+	sweepTimer   *time.Timer
+	closed       bool
+	dialFails    atomic.Int32
+	backoffUntil atomic.Int64
 }
 
 type idleLane struct {
 	l     *lane
 	since time.Time
-	// used: the lane has carried a stream, so ServerSettings has been consumed and nothing should
-	// arrive on it while it is idle.
-	used bool
+	used  bool
 }
 
 func NewClient(cfg ClientConfig) (*Client, error) {
-	token, err := pskToken(cfg.PSK)
+	cred, err := deriveUserCred("", cfg.PSK)
 	if err != nil {
 		return nil, err
 	}
@@ -98,119 +96,197 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if cfg.MinIdle <= 0 {
 		cfg.MinIdle = defaultMinIdle
 	}
-	padding, err := derivePaddingScheme(token)
-	if err != nil {
-		return nil, fmt.Errorf("miu: failed to derive padding scheme: %w", err)
+	if cfg.MaxIdle <= 0 {
+		cfg.MaxIdle = maxIdleLanes
 	}
-	if cfg.PaddingScheme != "" {
-		padding = parsePaddingScheme(cfg.PaddingScheme)
-		if padding == nil {
-			return nil, errors.New("miu: bad padding scheme")
-		}
-	}
-	return &Client{cfg: cfg, token: token, padding: padding, derived: cfg.PaddingScheme == ""}, nil
+	return &Client{cfg: cfg, cred: cred}, nil
 }
 
-// TLSDialer returns a ClientConfig.Dial that connects to address over TCP and performs a TLS handshake
-// with cfg. A config without ServerName gets the host of address.
-//
-// The handshake is restricted to TLS 1.3, and Go's dynamic record sizing is switched off so that records
-// leave with the lengths the padding scheme asks for.
+// TLSDialer returns a ClientConfig.Dial that connects to address ("host:port" or "[ipv6/mask]:port")
+// over TCP and performs a TLS 1.3 handshake with cfg. Session ticket resumption (ClientSessionCache)
+// is enabled automatically when cfg.ClientSessionCache is nil, matching real browser behavior.
 func TLSDialer(address string, cfg *tls.Config) func(ctx context.Context) (net.Conn, error) {
+	return TLSDialerMultiSNI(address, cfg, nil)
+}
+
+// TLSDialerMultiSNI is TLSDialer with optional multi-SNI striping across serverNames (all covered by
+// the server's certificate) and optional IPv6 prefix rotation (e.g. "[2001:db8:abcd:1234::/64]:443").
+func TLSDialerMultiSNI(address string, cfg *tls.Config, serverNames []string) func(ctx context.Context) (net.Conn, error) {
 	if cfg == nil {
 		cfg = &tls.Config{}
 	}
-	cfg = cfg.Clone()
-	cfg.MinVersion = tls.VersionTLS13
-	cfg.DynamicRecordSizingDisabled = true
-	// No TCP keep-alive probes: an idle lane is meant to be silent.
-	d := &tls.Dialer{NetDialer: &net.Dialer{Timeout: defaultDialTimeout, KeepAlive: -1}, Config: cfg}
+	base := cfg.Clone()
+	base.MinVersion = tls.VersionTLS13
+	base.DynamicRecordSizingDisabled = true
+	pool, poolErr := ParseEndpointPool(address)
+	if poolErr == nil && pool.IsPrefix() {
+		// Never reuse TLS 1.3 session tickets across rotated IPv6 addresses: cleartext pre_shared_key
+		// ticket identities would let a passive observer link consecutive rotated destination IPs.
+		base.ClientSessionCache = nil
+	} else if base.ClientSessionCache == nil && !base.SessionTicketsDisabled {
+		base.ClientSessionCache = tls.NewLRUClientSessionCache(64)
+	}
+	if len(base.NextProtos) == 0 {
+		base.NextProtos = []string{"h2", "http/1.1"}
+	}
+	if poolErr == nil && base.ServerName == "" && !pool.IsPrefix() {
+		base.ServerName = pool.DefaultSNI()
+	}
+	var names []string
+	for _, n := range serverNames {
+		if n != "" {
+			names = append(names, n)
+		}
+	}
+	var idx atomic.Uint32
+	idx.Store(uint32(fastRandIntn(1024)))
+	netDialer := &net.Dialer{Timeout: defaultDialTimeout, KeepAlive: -1}
 	return func(ctx context.Context) (net.Conn, error) {
-		return d.DialContext(ctx, "tcp", address)
+		if poolErr != nil {
+			return nil, poolErr
+		}
+		targetAddr, err := pool.Resolve()
+		if err != nil {
+			return nil, err
+		}
+		c := base
+		if len(names) > 0 {
+			c = base.Clone()
+			c.ServerName = names[int(idx.Add(1))%len(names)]
+		}
+		d := &tls.Dialer{NetDialer: netDialer, Config: c}
+		return d.DialContext(ctx, "tcp", targetAddr)
 	}
 }
 
 // ---- the lane pool ----
 
-func (c *Client) currentPadding() *paddingScheme {
-	p, _ := c.basePadding()
-	return p
-}
-
-// basePadding returns the scheme new lanes start from and whether it is the PSK-derived one.
-func (c *Client) basePadding() (*paddingScheme, bool) {
-	c.paddingMu.RLock()
-	p, derived := c.padding, c.derived
-	c.paddingMu.RUnlock()
-	if p == nil {
-		return defaultScheme, false
+func (c *Client) waitDialBackoff(ctx context.Context) error {
+	until := c.backoffUntil.Load()
+	if until == 0 {
+		return nil
 	}
-	return p, derived
+	wait := time.Until(time.Unix(0, until))
+	if wait <= 0 {
+		return nil
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
-func (c *Client) updatePadding(p *paddingScheme) {
-	if p == nil {
+func (c *Client) recordDialFailure(ctx context.Context) {
+	// Local caller cancellation is not a network/censor disruption.
+	if ctx.Err() != nil {
 		return
 	}
-	c.paddingMu.Lock()
-	c.padding, c.derived = p, false
-	c.paddingMu.Unlock()
+	fails := c.dialFails.Add(1)
+	shift := fails - 1
+	if shift > 4 {
+		shift = 4
+	}
+	base := dialBackoffBase << uint(shift)
+	if base > dialBackoffMax {
+		base = dialBackoffMax
+	}
+	// Randomized jitter in [0.5*base, 1.5*base] breaks sub-millisecond robotic RST-reconnect bursts.
+	delay := base/2 + time.Duration(fastRandFloat64()*float64(base))
+	c.backoffUntil.Store(time.Now().Add(delay).UnixNano())
 }
 
-// dial opens a new lane: the outer handshake. The authentication header, its padding and Settings are not
-// written yet: they go at the start of the lane's first write, in the same record — for a lane dialed
-// for a stream, the stream's opening packet, which follows within firstPayloadWait; for a lane that
-// warms the pool, whatever stream takes it. Nothing is waited for.
 func (c *Client) dial(ctx context.Context) (*lane, error) {
-	conn, err := c.cfg.Dial(ctx)
-	if err != nil {
+	if err := c.waitDialBackoff(ctx); err != nil {
 		return nil, err
 	}
-	l := newLane(conn, false, !c.cfg.DisableRaw)
-	l.client = c
-	base, derived := c.basePadding()
-	scheme := base
-	if derived {
-		scheme = newLaneScheme(c.token, base)
+	conn, err := c.cfg.Dial(ctx)
+	if err != nil {
+		c.recordDialFailure(ctx)
+		return nil, err
 	}
-	l.base = base
-	l.scheme.Store(scheme)
-	padlen := scheme.padding0()
-	hello := append(make([]byte, 0, authHead+int(padlen)+64), c.token[:]...)
-	hello = append(hello, byte(padlen>>8), byte(padlen))
-	hello = append(hello, make([]byte, padlen)...)
-	hello = appendFrame(hello, frSettings, l.settingsText("\npadding-md5="+base.md5))
-	// Nothing is written yet, also on a lane dialed to warm the pool: the header goes at the start of the
-	// lane's first write. A lane that sent its header and then nothing would stand out; one that sends
-	// nothing at all until it is used, or is closed unused, is what a browser's preconnect looks like.
+	// A custom dialer may return a lazy TLS client, or negotiate TLS 1.2.
+	// Finish the handshake before inspecting the negotiated version and exporter.
+	if hc, ok := conn.(interface{ HandshakeContext(context.Context) error }); ok {
+		if err := hc.HandshakeContext(ctx); err != nil {
+			conn.Close()
+			c.recordDialFailure(ctx)
+			return nil, err
+		}
+	}
+	ver, isTLS := tlsConnVersion(conn)
+	if isTLS && ver != tls.VersionTLS13 {
+		conn.Close()
+		c.recordDialFailure(ctx)
+		return nil, errors.New("miu: outer TLS 1.3 required")
+	}
+	ekm, exported := channelBindingForWrite(conn, time.Now())
+	if isTLS && !exported {
+		conn.Close()
+		c.recordDialFailure(ctx)
+		return nil, errors.New("miu: TLS exporter unavailable")
+	}
+	c.dialFails.Store(0)
+	c.backoffUntil.Store(0)
+
+	rawMode := resolveRawMode(c.cfg.RawMode, c.cfg.DisableRaw)
+	l := newLane(conn, false, rawMode)
+	l.client = c
+	hello, err := buildClientHello(c.cred, ekm, l.capFlags())
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	// Held back until the lane's first write: pre-warmed unused lanes stay completely silent like
+	// browser preconnect sockets, and cold lanes merge auth with OPEN + initial payload.
 	l.prefix = hello
 	l.unauthed.Store(true)
-	l.preauthTTL = jitter(preauthLaneTTL, 0.8)
-	l.idleScale = 0.8 + 0.2*mrand.Float64()
+	l.preauthTTL = l.rng.jitter(preauthLaneTTL, 0.8)
+	l.idleScale = 0.8 + 0.2*l.rng.float64()
 	l.event("dial")
 	return l, nil
 }
 
-// ttl is how long the lane ranked rank from the newest (0 = newest) may stay in the pool.
 func (c *Client) ttl(l *lane, rank int) time.Duration {
 	if l.unauthed.Load() {
-		// Never used: the server waits for the header for its handshake timeout only.
 		return l.preauthTTL
 	}
 	d := c.cfg.LaneIdle
 	if rank < warmLanes && d < warmLaneIdle {
 		d = warmLaneIdle
 	}
-	if peer := time.Duration(l.peerIdle.Load()) * time.Second; peer > 10*time.Second && peer-5*time.Second < d {
-		d = peer - 5*time.Second
+	if peer := time.Duration(l.peerIdle.Load()) * time.Second; peer > 0 {
+		margin := peer / 4
+		if margin > 5*time.Second {
+			margin = 5 * time.Second
+		}
+		if peer-margin < d {
+			d = peer - margin
+		}
 	}
-	if l.idleScale > 0 {
+	if l.idleScale > 0 && d > 10*time.Second {
 		d = time.Duration(float64(d) * l.idleScale)
 	}
 	return d
 }
 
-// takeIdle returns the most recently returned idle lane that is still alive.
+// Idle time starts at put, while the absolute lifetime starts at dial.
+func (c *Client) expiresAt(it idleLane, rank int) time.Time {
+	start := it.since
+	if it.l.unauthed.Load() {
+		// Returning an unopened stream does not restart the server handshake timer.
+		start = it.l.born
+	}
+	idleEnd := start.Add(c.ttl(it.l, rank))
+	if end := it.l.born.Add(it.l.maxLife); end.Before(idleEnd) {
+		return end
+	}
+	return idleEnd
+}
+
 func (c *Client) takeIdle(now time.Time) (*lane, bool) {
 	for {
 		c.mu.Lock()
@@ -223,25 +299,22 @@ func (c *Client) takeIdle(now time.Time) (*lane, bool) {
 		c.idle = c.idle[:n-1]
 		c.mu.Unlock()
 
-		alive, pending := connAlive(it.l.sock)
-		// Nothing should arrive on a used idle lane: if something has, the server is closing it
-		// (close_notify). A lane that has not been used yet is different: it has not sent its header,
-		// so the server says nothing on it but may well have sent its post-handshake records (session
-		// tickets — a REALITY server sends them after the client's Finished), which nobody has read.
-		// Those are not a close; the server only closes an unused lane at its handshake timeout, which
-		// preauthLaneTTL stays under. The TLS layer takes the tickets off on the lane's first read.
-		if pending && it.l.unauthed.Load() {
-			pending = false
+		if it.l.retired() {
+			it.l.close()
+			continue
 		}
-		if now.Sub(it.since) < c.ttl(it.l, 0) && alive && !pending {
+		alive, pending := connAlive(it.l.sock)
+		if pending && it.l.unauthed.Load() {
+			pending = false // unread post-handshake TLS session tickets on a fresh pre-warmed lane
+		}
+		if now.Before(c.expiresAt(it, 0)) && alive && !pending {
+			it.l.resetStreamTaint()
 			return it.l, it.used
 		}
 		it.l.close()
 	}
 }
 
-// get returns a lane: one from the pool if there is any, a freshly dialed one otherwise. When streams
-// are being opened in a row it also warms the pool up in the background.
 func (c *Client) get(ctx context.Context) (l *lane, pooled, used bool, err error) {
 	now := time.Now()
 	c.mu.Lock()
@@ -250,13 +323,18 @@ func (c *Client) get(ctx context.Context) (l *lane, pooled, used bool, err error
 		return nil, false, false, ErrClientClosed
 	}
 	c.mu.Unlock()
+	if c.cfg.DisableReuse {
+		l, err = c.dial(ctx)
+		return l, false, false, err
+	}
 	l, used = c.takeIdle(now)
 
 	c.mu.Lock()
 	burst := !c.lastOpen.IsZero() && now.Sub(c.lastOpen) <= laneBurstWindow
 	c.lastOpen = now
 	warm := 0
-	if burst {
+	// Circuit-breaker: suppress speculative pre-warming whenever recent outer dials are failing.
+	if burst && !c.closed && c.dialFails.Load() == 0 {
 		if warm = c.cfg.MinIdle - len(c.idle) - c.pending; warm < 0 {
 			warm = 0
 		}
@@ -265,13 +343,13 @@ func (c *Client) get(ctx context.Context) (l *lane, pooled, used bool, err error
 	c.mu.Unlock()
 	for i := 0; i < warm; i++ {
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), defaultDialTimeout)
-			nl, err := c.dial(ctx)
+			dctx, cancel := context.WithTimeout(context.Background(), defaultDialTimeout)
+			nl, derr := c.dial(dctx)
 			cancel()
 			c.mu.Lock()
 			c.pending--
 			c.mu.Unlock()
-			if err == nil {
+			if derr == nil {
 				c.put(nl, false)
 			}
 		}()
@@ -285,75 +363,111 @@ func (c *Client) get(ctx context.Context) (l *lane, pooled, used bool, err error
 	return l, false, false, err
 }
 
-// put returns a lane to the pool.
 func (c *Client) put(l *lane, used bool) {
+	if used {
+		l.streamCount.Add(1)
+	}
+	if c.cfg.DisableReuse || l.retired() {
+		l.close()
+		return
+	}
+	l.resetStreamTaint()
+
+	var evict *lane
+	now := time.Now()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		l.close()
 		return
 	}
-	if len(c.idle) >= maxIdleLanes {
-		c.idle[0].l.close()
+	if len(c.idle) >= c.cfg.MaxIdle {
+		evict = c.idle[0].l
 		c.idle = c.idle[1:]
 	}
-	c.idle = append(c.idle, idleLane{l: l, since: time.Now(), used: used})
+	c.idle = append(c.idle, idleLane{l: l, since: now, used: used})
+	c.armSweepLocked(now)
 	c.mu.Unlock()
-	// Sweep when this lane's time is up, whichever rank it will have then (ttl depends on it only through
-	// being among the warmLanes newest), so that it is closed at its own jittered moment.
-	time.AfterFunc(c.ttl(l, 0)+10*time.Millisecond, c.sweep)
-	time.AfterFunc(c.ttl(l, warmLanes)+10*time.Millisecond, c.sweep)
+	if evict != nil {
+		evict.close()
+	}
 }
 
-// sweep closes the idle lanes that have been in the pool for too long.
+// armSweepLocked schedules a single shared sweep timer at the earliest expiration among pooled lanes,
+// eliminating v2's unbounded timer accumulation under high short-stream RPS. Caller holds c.mu.
+func (c *Client) armSweepLocked(now time.Time) {
+	if len(c.idle) == 0 || c.closed {
+		if c.sweepTimer != nil {
+			c.sweepTimer.Stop()
+		}
+		return
+	}
+	earliest := time.Hour
+	for i, it := range c.idle {
+		rem := c.expiresAt(it, len(c.idle)-1-i).Sub(now)
+		if rem < earliest {
+			earliest = rem
+		}
+	}
+	if earliest < 10*time.Millisecond {
+		earliest = 10 * time.Millisecond
+	} else {
+		earliest += 10 * time.Millisecond
+	}
+	if c.sweepTimer == nil {
+		c.sweepTimer = time.AfterFunc(earliest, c.sweep)
+	} else {
+		c.sweepTimer.Reset(earliest)
+	}
+}
+
 func (c *Client) sweep() {
 	now := time.Now()
 	c.mu.Lock()
 	keep := c.idle[:0]
 	var stale []*lane
 	for i, it := range c.idle {
-		if now.Sub(it.since) < c.ttl(it.l, len(c.idle)-1-i) {
+		if !it.l.retired() && now.Before(c.expiresAt(it, len(c.idle)-1-i)) {
 			keep = append(keep, it)
 		} else {
 			stale = append(stale, it.l)
 		}
 	}
 	c.idle = keep
+	c.armSweepLocked(now)
 	c.mu.Unlock()
 	for _, l := range stale {
 		l.close()
 	}
 }
 
-// CloseIdle closes every idle lane. Call it after the network has changed (Wi-Fi to cellular and the
-// like): the pooled connections are dead by then. Streams in progress are not touched.
+// CloseIdle closes every idle lane (e.g. after a network interface switch).
 func (c *Client) CloseIdle() {
 	c.mu.Lock()
 	idle := c.idle
 	c.idle = nil
+	if c.sweepTimer != nil {
+		c.sweepTimer.Stop()
+	}
 	c.mu.Unlock()
 	for _, it := range idle {
 		it.l.close()
 	}
 }
 
-// Close closes the idle lanes and makes the client refuse new streams. A stream in progress keeps
-// working; its lane is closed when the stream ends.
+// Close closes idle lanes and makes the client refuse new streams.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	c.closed = true
+	if c.sweepTimer != nil {
+		c.sweepTimer.Stop()
+	}
 	c.mu.Unlock()
 	c.CloseIdle()
 	return nil
 }
 
-// DialContext opens a stream to address ("host:port"; a domain name is resolved by the server).
-// network must be "tcp", "tcp4" or "tcp6".
-//
-// The call returns as soon as a lane is at hand: the server does not acknowledge the destination, so a
-// target that cannot be reached shows up as an immediate end of stream on the first Read. The returned
-// connection also has a CloseWrite method. Closing it before both directions have ended aborts the
-// stream (the lane still goes back to the pool).
+// DialContext opens a stream to address ("host:port"; domain names are resolved by the server).
 func (c *Client) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	switch network {
 	case "tcp", "tcp4", "tcp6":

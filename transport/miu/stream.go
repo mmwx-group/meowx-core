@@ -11,65 +11,59 @@ import (
 	"time"
 )
 
-// holdWait is how long the start of an inner record may wait for the rest of the record, counted from
-// when it was first held, before it goes out as DATA instead. The inner TLS cannot use a record before it is complete, so holding the tail
-// costs the application nothing as long as the rest follows promptly.
-const holdWait = 20 * time.Millisecond
+const (
+	holdWait       = 20 * time.Millisecond
+	alertAbortSpan = 500 * time.Millisecond
+)
 
 var (
 	errDownEnd = errors.New("miu: end of downlink")
 	errSwapped = errors.New("miu: lane replaced")
 )
 
-// stream is the client side of one stream, as a net.Conn. It owns its lane until both directions have
-// ended, then hands it back to the pool. Closing it earlier aborts the stream: RESET goes out, the
-// downlink is read up to the server's END and dropped, and the lane is pooled all the same.
 type stream struct {
 	c      *Client
 	remote net.Addr
-	// open is what starts the stream: the OPEN frame, for UDP followed by the DATA frame with the UoT
-	// request. It leaves together with the first payload, or alone after firstPayloadWait.
-	open  []byte
-	lane  atomic.Pointer[lane]
-	state streamState
-	timer *time.Timer
+	open   []byte
+	lane   atomic.Pointer[lane]
+	state  streamState
+	timer  *time.Timer
+	udp    bool
 
-	// rmu guards the read side: Read, and the drain that follows Close.
 	rmu       sync.Mutex
 	downScan  recScan
 	downEnded bool
 	rerr      error
+	downBytes atomic.Int64
 
-	// wmu guards the write side: Write, CloseWrite, the deferred OPEN, a replay and the abort.
-	// Lock order: rmu, wmu, mu.
-	wmu     sync.Mutex
-	opened  bool // OPEN has been sent
-	upScan  recScan
-	raw     bool // the uplink is in its raw phase
-	upEnded bool // END has been sent
-	werr    error
-	history []byte // the uplink so far, kept while a replay is still possible
-	frames  []byte // scratch
+	wmu            sync.Mutex
+	opened         bool
+	upMorph        streamMorph
+	upScan         recScan
+	raw            bool
+	upEnded        bool
+	werr           error
+	upBytes        atomic.Int64
+	lastWriteAlert bool // true when the most recent Write after Ghost RAW started looked like an inner TLS 1.3 alert (24..300B)
+	lastAlertAt    time.Time
+	lastAlertDown  int64
+	frames         []byte
 
-	// hold is the start of an inner record whose rest has not been written yet: a raw segment only takes
-	// whole records. holdTimer sends it as DATA after holdWait. Guarded by wmu.
 	hold      []byte
 	holdSpare []byte
 	holdTimer *time.Timer
 
-	mu sync.Mutex
-	// replayable: the lane came from the pool, nothing has been received and at most replayLimit sent.
-	// If the lane turns out to be dead the stream starts over on a new one. swapping: that is underway.
+	mu         sync.Mutex
 	replayable bool
 	swapping   bool
-	sawDown    bool // a downlink frame of this stream has arrived
+	sawDown    bool
 	upDone     bool
 	downDone   bool
-	released   bool // the lane is no longer the stream's
+	released   bool
 	rd, wd     time.Time
-	laneUsed   bool // the lane had carried a stream before this one
+	laneUsed   bool
 
-	seenDown atomic.Bool // sawDown, readable without mu
+	seenDown atomic.Bool
 	closed   atomic.Bool
 }
 
@@ -78,23 +72,38 @@ func (c *Client) open(ctx context.Context, open []byte, remote net.Addr, udp boo
 	if err != nil {
 		return nil, err
 	}
-	s := &stream{c: c, remote: remote, open: open, replayable: pooled, laneUsed: used}
+	rng := newMorphRng()
+	s := &stream{
+		c:          c,
+		remote:     remote,
+		open:       open,
+		udp:        udp,
+		upMorph:    newStreamMorph(&rng),
+		replayable: pooled,
+		laneUsed:   used,
+	}
 	s.lane.Store(l)
-	// UDP streams never use raw segments; neither does a lane that cannot carry them.
-	s.upScan = recScan{st: &s.state, dead: udp || !l.canRaw, follow: true}
-	s.downScan = recScan{st: &s.state, dead: udp || !l.canRaw}
+	s.upScan = recScan{st: &s.state, dead: udp || !l.canSendRaw, follow: true, checkCH: true}
+	s.downScan = recScan{st: &s.state, dead: udp || !l.canSendRaw}
 	s.timer = time.AfterFunc(firstPayloadWait, s.flushOpen)
 	return s, nil
 }
 
 // ---- the write side ----
 
-// Write sends p up the stream. Each call (up to maxBatch bytes of it) is one batch: a "packet" for the
-// shaping while the stream is in its DATA phase, a raw segment once the inner TLS 1.3 handshake is past
-// and the batch is large enough.
 func (s *stream) Write(p []byte) (int, error) {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
+	if len(p) > 0 {
+		l := s.lane.Load()
+		if !s.udp && l != nil && l.rawTainted.Load() && looksLikeInnerTLS13Alert(p) {
+			s.lastWriteAlert = true
+			s.lastAlertAt = time.Now()
+			s.lastAlertDown = s.downBytes.Load()
+		} else {
+			s.lastWriteAlert = false
+		}
+	}
 	total := 0
 	for {
 		switch {
@@ -109,7 +118,6 @@ func (s *stream) Write(p []byte) (int, error) {
 		}
 		k := minInt(len(p), maxBatch)
 		if s.raw {
-			// Room for a held record tail: a raw segment stays within maxSeg.
 			k = minInt(len(p), maxSeg/2)
 		}
 		if err := s.send(p[:k]); err != nil {
@@ -121,9 +129,9 @@ func (s *stream) Write(p []byte) (int, error) {
 	}
 }
 
-// send writes one batch. Caller holds wmu.
 func (s *stream) send(b []byte) error {
 	l := s.lane.Load()
+	upTotal := s.upBytes.Add(int64(len(b)))
 	if s.raw {
 		err := s.sendRaw(l, b)
 		if err != nil {
@@ -132,40 +140,26 @@ func (s *stream) send(b []byte) error {
 		return err
 	}
 	ready := s.upScan.feed(b)
-	if err := s.sendPacket(l, b); err == nil {
-		s.remember(b)
-	} else {
-		if !s.replay(l) {
-			l.close()
-			return err
-		}
-		l = s.lane.Load()
-		if err := s.sendPacket(l, b); err != nil {
-			l.close()
-			return err
-		}
+	canEnter := ready && l.canSendRaw && l.peerRaw.Load() && upTotal >= rawMinUp
+	enterNow := canEnter && s.upScan.atBoundary()
+	if err := s.sendPacket(l, b, enterNow); err != nil {
+		l.close()
+		return err
 	}
-	// The record header that makes the direction ready went out as DATA; raw segments start with the
-	// next batch, provided the peer can take them.
-	if ready && l.peerRaw.Load() {
+	if canEnter {
 		s.raw = true
 	}
 	return nil
 }
 
-// sendRaw sends b in the raw phase. Raw segments carry whole inner records only: the start of a record
-// whose rest has not arrived is held back (see holdWait), and a record that has already been partly
-// sent as DATA is finished as DATA. A batch smaller than rawMin goes as DATA. Caller holds wmu.
 func (s *stream) sendRaw(l *lane, b []byte) error {
 	sc := &s.upScan
 	if sc.lost {
 		return s.sendRawData(l, b)
 	}
-	// A record begun in DATA ends in DATA: a raw segment must start on a record boundary.
 	cont := len(s.hold) == 0 && !sc.atBoundary()
 	first, last := sc.walk(b)
 	if sc.lost {
-		// The uplink no longer parses as TLS records: no more raw segments on this stream.
 		h := s.takeHold()
 		if err := s.sendRawData(l, h); err != nil {
 			return err
@@ -176,30 +170,21 @@ func (s *stream) sendRaw(l *lane, b []byte) error {
 		if first < 0 {
 			return s.sendRawData(l, b)
 		}
-		if err := s.sendRawData(l, b[:first]); err != nil {
+		// Finished the record begun in DATA: transition back into Ghost RAW right on this boundary.
+		if err := l.writeDataEnterGhost(b[:first]); err != nil {
 			return err
 		}
 		b, last = b[first:], last-first
 	}
-	// The whole records are hold + b[:last]; the rest of b starts the next record.
 	if last > 0 {
 		whole := b[:last]
 		b = b[last:]
 		h := s.takeHold()
-		var err error
-		if n := len(h) + len(whole); n >= rawMin {
-			err = l.writeRawRecords(h, whole)
-		} else {
-			s.frames = appendData(appendData(s.frames[:0], h), whole)
-			err = l.writeUnshaped(s.frames)
-		}
-		if err != nil {
+		if err := l.writeRawRecords(h, whole); err != nil {
 			return err
 		}
 	}
 	if len(b) > 0 {
-		// The wait counts from when the start of the record was first held: more pieces of the same
-		// record do not extend it.
 		if len(s.hold) == 0 {
 			if s.holdTimer == nil {
 				s.holdTimer = time.AfterFunc(holdWait, s.flushHold)
@@ -212,7 +197,6 @@ func (s *stream) sendRaw(l *lane, b []byte) error {
 	return nil
 }
 
-// sendRawData sends b as DATA frames, unshaped, in the raw phase. Caller holds wmu.
 func (s *stream) sendRawData(l *lane, b []byte) error {
 	if len(b) == 0 {
 		return nil
@@ -221,8 +205,6 @@ func (s *stream) sendRawData(l *lane, b []byte) error {
 	return l.writeUnshaped(s.frames)
 }
 
-// takeHold empties the hold and returns what it had. The two hold buffers take turns, so the result
-// stays valid until the next takeHold. Caller holds wmu.
 func (s *stream) takeHold() []byte {
 	h := s.hold
 	s.hold, s.holdSpare = s.holdSpare[:0], h
@@ -232,8 +214,6 @@ func (s *stream) takeHold() []byte {
 	return h
 }
 
-// flushHold sends a held record tail as DATA once holdWait has passed without the rest of the record;
-// the rest then follows as DATA too.
 func (s *stream) flushHold() {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
@@ -248,36 +228,19 @@ func (s *stream) flushHold() {
 	}
 }
 
-// sendPacket sends b as the next shaped packet, preceded by OPEN if that is still to go.
-func (s *stream) sendPacket(l *lane, b []byte) error {
+func (s *stream) sendPacket(l *lane, b []byte, enterGhost bool) error {
 	s.frames = s.frames[:0]
 	if !s.opened {
 		s.frames = append(s.frames, s.open...)
 	}
 	s.frames = appendData(s.frames, b)
-	if err := l.writeLanePacket(s.frames); err != nil {
+	if err := l.writeStreamPacket(&s.upMorph, s.frames, enterGhost); err != nil {
 		return err
 	}
 	s.opened = true
 	return nil
 }
 
-// remember keeps b for a possible replay. Caller holds wmu.
-func (s *stream) remember(b []byte) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.replayable {
-		return
-	}
-	if s.sawDown || len(s.history)+len(b) > replayLimit {
-		s.replayable, s.history = false, nil
-		return
-	}
-	s.history = append(s.history, b...)
-}
-
-// flushOpen sends OPEN on its own when the application has not written anything within
-// firstPayloadWait: a protocol in which the server speaks first must not wait for the client.
 func (s *stream) flushOpen() {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
@@ -285,13 +248,12 @@ func (s *stream) flushOpen() {
 		return
 	}
 	l := s.lane.Load()
-	if err := s.sendPacket(l, nil); err != nil && !s.replay(l) {
+	if err := s.sendPacket(l, nil, false); err != nil && !s.replay(l) {
 		l.close()
 		s.werr = err
 	}
 }
 
-// CloseWrite ends the uplink (a half-close). The downlink keeps going.
 func (s *stream) CloseWrite() error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
@@ -304,21 +266,23 @@ func (s *stream) CloseWrite() error {
 		return s.werr
 	}
 	s.timer.Stop()
-	if len(s.hold) > 0 {
-		if err := s.sendRawData(s.lane.Load(), s.takeHold()); err != nil {
-			s.lane.Load().close()
-			s.werr = err
-			return err
-		}
-	}
 	s.upEnded = true
-	// Like shutdown(2), the half-close is not subject to the write deadline. (crypto/tls, when it is
-	// the inner connection, leaves an expired one behind after sending its close_notify.)
 	s.mu.Lock()
 	s.wd = time.Time{}
 	l := s.lane.Load()
 	_ = l.conn.SetWriteDeadline(time.Time{})
 	s.mu.Unlock()
+
+	// Coalesce any held tail bytes with frEnd into a single outer TLS record when closing write.
+	if len(s.hold) > 0 {
+		if err := l.writeDataAndEnd(s.takeHold()); err != nil {
+			l.close()
+			s.werr = err
+			return err
+		}
+		s.finish(true, false)
+		return nil
+	}
 	if err := s.sendEnd(l, frEnd); err != nil && !s.replay(l) {
 		l.close()
 		s.werr = err
@@ -328,33 +292,28 @@ func (s *stream) CloseWrite() error {
 	return nil
 }
 
-// sendEnd ends the uplink with END or RESET, preceded by OPEN if that is still to go. Nothing here is
-// shaped: END has to be the last byte of the direction. A PAD after it would reach the server while it
-// already considers the stream over. Caller holds wmu.
 func (s *stream) sendEnd(l *lane, typ byte) error {
-	var b []byte
 	if !s.opened {
+		var b []byte
 		b = append(b, s.open...)
+		if err := l.writeUnshaped(appendFrame(b, typ, nil)); err != nil {
+			return err
+		}
+		s.opened = true
+		return nil
 	}
-	if err := l.writeUnshaped(appendFrame(b, typ, nil)); err != nil {
-		return err
-	}
-	s.opened = true
-	return nil
+	return l.writeFrame(typ, nil)
 }
 
-// replay starts the stream over on a freshly dialed lane after old has failed: OPEN, everything sent so
-// far, and END if the uplink had already ended. It is done at most once, and only while the lane came
-// from the pool and nothing of the downlink has been seen — the case of a pooled lane that died without
-// the client noticing. The other idle lanes went through the same network, so they are dropped too.
-// It reports whether the stream now has a working lane. Caller holds wmu.
 func (s *stream) replay(old *lane) bool {
 	s.mu.Lock()
 	if s.lane.Load() != old {
 		s.mu.Unlock()
-		return true // the other side of the stream has already done it
+		return true
 	}
-	if !s.replayable || s.sawDown || s.closed.Load() {
+	// A failed or unanswered write can still have reached the target. Only
+	// reconnect a pooled lane before the first application write attempt.
+	if !s.replayable || s.upBytes.Load() != 0 || s.sawDown || s.closed.Load() {
 		s.mu.Unlock()
 		return false
 	}
@@ -367,16 +326,13 @@ func (s *stream) replay(old *lane) bool {
 	nl, err := s.c.dial(ctx)
 	cancel()
 	if err == nil {
-		// The new lane is fresh: the packet numbering starts over.
-		err = nl.writeLanePacket(appendData(append([]byte(nil), s.open...), s.history))
-		if err == nil && s.upEnded {
-			err = nl.writeFrame(frEnd, nil)
-		}
+		rng := newMorphRng()
+		s.upMorph = newStreamMorph(&rng)
+		err = nl.writeStreamPacketEnd(&s.upMorph, s.open, false, s.upEnded)
 		if err != nil {
 			nl.close()
 		}
 	}
-	s.history = nil
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -420,6 +376,7 @@ func (s *stream) Read(p []byte) (int, error) {
 		}
 		n, err := s.readOn(l, p)
 		if n > 0 {
+			s.downBytes.Add(int64(n))
 			return n, nil
 		}
 		switch {
@@ -428,13 +385,11 @@ func (s *stream) Read(p []byte) (int, error) {
 			s.finish(false, true)
 			return 0, io.EOF
 		case errors.Is(err, os.ErrDeadlineExceeded) && !l.closed.Load():
-			// A deadline set by the application, or the wake-up from Close. The read cursor is intact.
 			if s.closed.Load() {
 				return 0, net.ErrClosed
 			}
 			return 0, err
 		}
-		// The lane failed. A dead pooled lane is replaced once; make sure a writer blocked on it lets go.
 		l.close()
 		if !s.seenDown.Load() {
 			s.wmu.Lock()
@@ -445,22 +400,19 @@ func (s *stream) Read(p []byte) (int, error) {
 			}
 		}
 		if err == errSwapped || err == io.EOF {
-			err = io.ErrUnexpectedEOF // the lane ended, not the stream
+			err = io.ErrUnexpectedEOF
 		}
 		s.rerr = err
 		return 0, err
 	}
 }
 
-// readOn reads downlink payload from l into p. It returns errDownEnd at the server's END.
 func (s *stream) readOn(l *lane, p []byte) (int, error) {
 	for {
 		if l.pending() {
 			data := l.dataLeft > 0
 			n, err := l.readPayload(p)
 			if n > 0 && data {
-				// The inner ServerHello is in the downlink's DATA: the uplink learns from it whether
-				// the inner connection is TLS 1.3.
 				s.downScan.feed(p[:n])
 			}
 			if n > 0 || err != nil {
@@ -473,7 +425,7 @@ func (s *stream) readOn(l *lane, p []byte) (int, error) {
 			return 0, err
 		}
 		switch typ {
-		case frData, frRaw:
+		case frData, frGhostData:
 			if !s.noteDown(l) {
 				return 0, errSwapped
 			}
@@ -493,8 +445,6 @@ func (s *stream) readOn(l *lane, p []byte) (int, error) {
 	}
 }
 
-// noteDown records that the downlink has begun, which rules a replay out. It reports false when a
-// replay got there first: l is then no longer the stream's lane.
 func (s *stream) noteDown(l *lane) bool {
 	if s.seenDown.Load() {
 		return true
@@ -511,7 +461,6 @@ func (s *stream) noteDown(l *lane) bool {
 
 // ---- the end of a stream ----
 
-// finish records the end of a direction. Once both have ended the lane goes back to the pool.
 func (s *stream) finish(up, down bool) {
 	s.mu.Lock()
 	s.upDone = s.upDone || up
@@ -523,17 +472,15 @@ func (s *stream) finish(up, down bool) {
 	s.released = true
 	l := s.lane.Load()
 	s.mu.Unlock()
-	if l.closed.Load() || l.conn.SetDeadline(time.Time{}) != nil {
+
+	totalBytes := s.downBytes.Load() + s.upBytes.Load()
+	if l.closed.Load() || totalBytes >= retireBulkBytes || l.conn.SetDeadline(time.Time{}) != nil {
 		l.close()
 		return
 	}
 	s.c.put(l, true)
 }
 
-// Close ends the stream. If a direction is still open this is an abort: the server is sent RESET and the
-// rest of the downlink is discarded in the background, after which the lane returns to the pool. Aborts
-// are common (an application closing a connection, a speed test that has read enough), and giving up a
-// lane for each of them would leave the pool without warm connections.
 func (s *stream) Close() error {
 	if !s.closed.CompareAndSwap(false, true) {
 		return nil
@@ -544,7 +491,6 @@ func (s *stream) Close() error {
 		s.mu.Unlock()
 		return nil
 	}
-	// Wake a blocked Read now; give a blocked Write until the end of the drain.
 	l := s.lane.Load()
 	_ = l.conn.SetReadDeadline(time.Now())
 	_ = l.conn.SetWriteDeadline(time.Now().Add(abortDrain))
@@ -567,26 +513,45 @@ func (s *stream) abort() {
 	s.mu.Unlock()
 
 	l := s.lane.Load()
+	if len(s.hold) > 0 {
+		_ = s.takeHold()
+		if l.outGhost {
+			s.wmu.Unlock()
+			l.close()
+			return
+		}
+	}
+
+	// Anti-oracle defense: if this stream entered Ghost RAW and either the inner TLS stack emitted a
+	// recent small TLS 1.3 alert record (24..300B, covering both unpadded 24B alerts and RFC 8446
+	// record-padded alerts triggered by active bit-flips), or a read error occurred, or StrictRawAbort
+	// is enabled, tear down the outer TCP connection immediately WITHOUT sending frReset or draining
+	// — matching single-layer TLS 1.3 packet-for-packet on the wire.
+	alertRecent := s.lastWriteAlert && time.Since(s.lastAlertAt) <= alertAbortSpan && s.downBytes.Load() == s.lastAlertDown
+	if l.rawTainted.Load() && !s.downEnded && (alertRecent || s.rerr != nil || (s.c != nil && s.c.cfg.StrictRawAbort)) {
+		s.wmu.Unlock()
+		l.close()
+		return
+	}
+
 	deadline := time.Now().Add(abortDrain)
 	clean := s.rerr == nil && s.werr == nil && !l.closed.Load()
 	opened, reset := s.opened, false
-	// A stream whose OPEN never left has nothing to take back. Otherwise: RESET while the downlink is
-	// still running — in place of END, or after it when the application half-closed first and then
-	// closed, the usual order — and a plain END when only the uplink was left open.
 	if clean && opened && !(s.upEnded && s.downEnded) {
 		_ = l.conn.SetWriteDeadline(deadline)
 		typ := byte(frEnd)
 		if !s.downEnded {
 			typ, reset = frReset, true
 		}
-		clean = l.writeFrame(typ, nil) == nil
+		clean = s.sendEnd(l, typ) == nil
 	}
+	totalBytes := s.upBytes.Load() + s.downBytes.Load()
 	s.wmu.Unlock()
 	if clean && opened && !s.downEnded {
 		_ = l.conn.SetReadDeadline(deadline)
 		clean = l.discardToEnd() == nil
 	}
-	if !clean || l.conn.SetDeadline(time.Time{}) != nil {
+	if !clean || totalBytes >= retireBulkBytes || l.conn.SetDeadline(time.Time{}) != nil {
 		l.close()
 		return
 	}
@@ -596,25 +561,13 @@ func (s *stream) abort() {
 	s.c.put(l, opened || s.laneUsed)
 }
 
-// ---- the rest of net.Conn ----
-
 func (s *stream) LocalAddr() net.Addr  { return s.lane.Load().conn.LocalAddr() }
 func (s *stream) RemoteAddr() net.Addr { return s.remote }
 
-func (s *stream) SetDeadline(t time.Time) error {
-	return s.setDeadline(&t, &t)
-}
+func (s *stream) SetDeadline(t time.Time) error      { return s.setDeadline(&t, &t) }
+func (s *stream) SetReadDeadline(t time.Time) error  { return s.setDeadline(&t, nil) }
+func (s *stream) SetWriteDeadline(t time.Time) error { return s.setDeadline(nil, &t) }
 
-func (s *stream) SetReadDeadline(t time.Time) error {
-	return s.setDeadline(&t, nil)
-}
-
-func (s *stream) SetWriteDeadline(t time.Time) error {
-	return s.setDeadline(nil, &t)
-}
-
-// setDeadline applies the deadlines to the lane while the stream still owns it. A read that times out
-// can be retried; a write that times out breaks the stream (the TLS record may be half written).
 func (s *stream) setDeadline(rd, wd *time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

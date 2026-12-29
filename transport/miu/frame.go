@@ -1,36 +1,91 @@
 package miu
 
 import (
-	"strconv"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
 )
 
-// Frames travel inside outer TLS records: type(1) · len(u16 BE) · payload.
+// RawMode controls whether inner TLS 1.3 ciphertext records travel as zero-overhead Ghost RAW
+// segments bypassing outer encryption.
+type RawMode uint8
+
 const (
-	frPad            = 0 // padding, discarded
-	frSettings       = 1 // C→S text
-	frServerSettings = 2 // S→C text
-	frUpdatePadding  = 3 // S→C padding scheme text
-	frOpen           = 4 // C→S socksAddr destination
-	frData           = 5 // payload, encrypted once by the outer TLS
-	frRaw            = 6 // u32 BE = N: N bytes follow on TCP outside the outer TLS. Last frame of its record
-	frEnd            = 7 // this direction is finished
-	frReset          = 8 // C→S abort the stream: the uplink ends here, stop the downlink and send END
+	// RawAuto (zero value) defaults to RawBoth: both directions use Ghost RAW (preserving full
+	// Linux splice zero-copy on both upload and download), while the inner handshake and the first
+	// 16 KiB of client uplink stay inside outer TLS 1.3 AEAD.
+	RawAuto RawMode = iota
+	// RawBoth enables bidirectional Ghost RAW (default high-throughput mode).
+	RawBoth
+	// RawDownOnly enables Ghost RAW exclusively on server→client downlink; client→server uplink
+	// remains inside outer TLS 1.3 AEAD.
+	RawDownOnly
+	// RawOff disables Ghost RAW in both directions (all traffic encrypted by outer TLS 1.3).
+	RawOff
+)
+
+func resolveRawMode(mode RawMode, disableRaw bool) RawMode {
+	if disableRaw || mode == RawOff {
+		return RawOff
+	}
+	if mode == RawDownOnly {
+		return RawDownOnly
+	}
+	return RawBoth
+}
+
+// ParseRawMode parses a configuration string ("", "auto", "both", "down", "down-only", "off").
+func ParseRawMode(s string) (RawMode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "auto", "both":
+		return RawBoth, nil
+	case "down", "down-only", "downonly":
+		return RawDownOnly, nil
+	case "off", "none", "disabled":
+		return RawOff, nil
+	default:
+		return RawAuto, fmt.Errorf("miu: unknown rawMode %q (expected both, down-only, or off)", s)
+	}
+}
+
+// Frames travel inside outer TLS 1.3 records: type(1) · len(u16 BE) · payload.
+// There are no stream IDs, no SYNACK, no heartbeats, and no ASCII settings or AnyTLS padding schemes.
+const (
+	frPad        = 0 // random-length padding frame, discarded
+	frServerCaps = 2 // S→C 3-byte binary capabilities: flags(1) · idleSeconds(u16 BE)
+	frOpen       = 4 // C→S socksAddr destination
+	frData       = 5 // payload encrypted by outer TLS
+	frGhostEnter = 6 // 1-byte payload (0x00), last frame of its outer record: raw inner TLS 1.3 0x17 records follow
+	frEnd        = 7 // empty: this direction's stream data ends here
+	frReset      = 8 // C→S empty: abort stream, discard remaining downlink up to END
+	frGhostExit  = 9 // empty: sent as a small outer record to exit Ghost RAW back to outer DATA mode
+
+	// frGhostData is an internal synthetic pseudo-type returned by lane.next() when raw inner TLS 1.3
+	// record bytes have been validated and queued for readPayload / spliceUp. Never written as a frame.
+	frGhostData = 0xfe
 
 	frameHead = 3
-	// maxData keeps one DATA frame, header included, inside a single TLS record.
-	maxData = 16000
-	// maxBatch is the largest batch of payload sent as one "packet" while a stream is in its DATA phase.
+	// maxPlain is the maximum plaintext one TLS 1.3 record carries (RFC 8446 §5.1).
+	maxPlain = 16384
+	// maxData aligns one full DATA frame (3-byte header + 16381-byte payload) to an exact 16384-byte
+	// TLS record plaintext (16401 bytes on wire), eliminating v2's 16401/15639 alternating fingerprint
+	// and AnyTLS's 65535B [16401x4, 23B] sawtooth.
+	maxData = maxPlain - frameHead
+	// maxBatch is 2 * maxData = 32762 bytes, whose two DATA frames total exactly 32768 bytes (2 * maxPlain),
+	// fitting inside the 32 KiB pooled buffer with zero heap allocation and producing exact 16401B TLS records.
 	maxBatch = 2 * maxData
-	// maxSeg is the upper bound of one raw segment.
+	// maxSeg bounds one zero-copy/raw move batch (1 MiB).
 	maxSeg = 1 << 20
-	// rawMin: in the raw phase a batch smaller than this still goes out as DATA. A RAW frame needs a record
-	// (and usually a packet) of its own, which doubles the packet count for small writes.
-	rawMin = 4096
-	// sniffLimit is how far into a direction the inner TLS handshake is looked for before giving up.
+	// rawMinDown: in Ghost RAW a downlink batch smaller than this before Ghost RAW is active stays in DATA.
+	rawMinDown = 4096
+	// rawMinUp: client uplink stays inside outer AEAD DATA until at least 16 KiB of inner TLS 1.3
+	// application payload has been sent, keeping ordinary HTTP requests protected by outer AEAD.
+	rawMinUp = 16384
+	// sniffLimit bounds how far into a stream direction the inner TLS 1.3 handshake is looked for.
 	sniffLimit = 64 << 10
+	// maxInnerRecord is RFC 8446 §5.2's strict upper bound on TLSCiphertext.length (2^14 + 256).
+	maxInnerRecord = 16384 + 256
 )
 
 func appendFrame(b []byte, typ byte, payload []byte) []byte {
@@ -48,8 +103,7 @@ func appendData(dst, p []byte) []byte {
 	return dst
 }
 
-// minInt is the builtin min of Go 1.21. This package keeps to the language and library of Go 1.20,
-// so that it can be copied into projects that still build with it.
+// minInt is the builtin min of Go 1.21, kept for Go 1.20 source compatibility (see go120_test.go).
 func minInt(a, b int) int {
 	if a < b {
 		return a
@@ -57,29 +111,33 @@ func minInt(a, b int) int {
 	return b
 }
 
-// parseKV parses a settings text: newline separated key=value pairs.
-func parseKV(text string) map[string]string {
-	m := make(map[string]string)
-	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(line)
-		if k, v, ok := strings.Cut(line, "="); ok {
-			m[k] = v
-		}
+func maxInt(a, b int) int {
+	if a > b {
+		return a
 	}
-	return m
+	return b
 }
 
-func kvInt(m map[string]string, key string) (int64, bool) {
-	v, ok := m[key]
-	if !ok {
-		return 0, false
+func encodeServerCaps(flags byte, idleSeconds int) []byte {
+	if idleSeconds < 0 {
+		idleSeconds = 0
 	}
-	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-	return n, err == nil
+	if idleSeconds > 0xffff {
+		idleSeconds = 0xffff
+	}
+	return []byte{flags, byte(idleSeconds >> 8), byte(idleSeconds)}
 }
 
-// bufSize is the size of the pooled scratch buffers used to move payload around.
-const bufSize = 32 << 10
+func decodeServerCaps(b []byte) (flags byte, idleSeconds int64, ok bool) {
+	if len(b) < 3 {
+		return 0, 0, false
+	}
+	return b[0], int64(b[1])<<8 | int64(b[2]), true
+}
+
+// bufSize is the size of pooled scratch buffers used to move payload around (64 KiB holds 4 full
+// TLS 1.3 records per chunk on Ghost RAW uplink and halves target.Write syscalls).
+const bufSize = 64 << 10
 
 var bufPool = sync.Pool{New: func() any { b := make([]byte, bufSize); return &b }}
 

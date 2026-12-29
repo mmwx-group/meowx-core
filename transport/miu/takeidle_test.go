@@ -37,7 +37,7 @@ func TestTakeIdleUnusedLaneWithPendingBytes(t *testing.T) {
 				t.Fatal("the bytes never arrived")
 			}
 		}
-		l := newLane(conn, false, false)
+		l := newLane(conn, false, RawOff)
 		l.unauthed.Store(!used)
 		l.preauthTTL = time.Minute
 		c := &Client{cfg: ClientConfig{LaneIdle: time.Minute}}

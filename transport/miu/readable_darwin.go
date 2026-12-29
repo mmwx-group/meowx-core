@@ -1,10 +1,13 @@
 package miu
 
-import "syscall"
+import (
+	"sync/atomic"
+	"syscall"
+)
 
 // segmentedCopy is off by default here: without splice the segmented downlink has no advantage over
 // reading into a buffer. The code path is the same as on Linux and the tests switch it on.
-var segmentedCopy = false
+var segmentedCopy atomic.Bool
 
 // canSegment tells whether readable works on this platform.
 const canSegment = true

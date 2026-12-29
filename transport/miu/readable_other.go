@@ -5,11 +5,12 @@ package miu
 import (
 	"errors"
 	"net"
+	"sync/atomic"
 	"time"
 )
 
 // segmentedCopy is unavailable on this platform: the server reads the target into a buffer instead.
-var segmentedCopy = false
+var segmentedCopy atomic.Bool
 
 // canSegment tells whether readable works on this platform.
 const canSegment = false

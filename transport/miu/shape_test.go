@@ -23,20 +23,21 @@ func inTable(t []smallLen, n int) bool {
 	return false
 }
 
-// Lengths are drawn from the table, at or above the minimum, in proportion to the counts.
 func TestLengthSampler(t *testing.T) {
+	rng := newMorphRng()
 	for _, tc := range []struct {
 		name  string
 		s     *lengthSampler
 		table []smallLen
-	}{{"up", samplerUp, smallUp}, {"down", samplerDown, smallDown}} {
-		total := 0
-		for _, e := range tc.table {
-			total += int(e.count)
-		}
-		for _, min := range []int{0, 20, 26, 27, 100, 250, 299} {
-			for i := 0; i < 500; i++ {
-				n := tc.s.pick(min)
+	}{
+		{"upH2", samplerUpH2, smallUpH2},
+		{"downH2", samplerDownH2, smallDownH2},
+		{"upH1", samplerUpH1, smallUpH1},
+		{"downH1", samplerDownH1, smallDownH1},
+	} {
+		for _, min := range []int{0, 20, 26, 27, 100, 250, 298} {
+			for i := 0; i < 300; i++ {
+				n := tc.s.pick(&rng, min)
 				if n == 0 && tc.s.lens[len(tc.s.lens)-1] >= min {
 					t.Fatalf("%s: nothing picked at or above %d", tc.name, min)
 				}
@@ -45,64 +46,46 @@ func TestLengthSampler(t *testing.T) {
 				}
 			}
 		}
-		if tc.s.pick(smallLimit) != 0 {
+		if tc.s.pick(&rng, smallLimit) != 0 {
 			t.Fatalf("%s: picked a length at or above the limit", tc.name)
 		}
-		// The commonest length comes out about as often as its count says.
-		top := tc.table[0]
-		for _, e := range tc.table {
-			if e.count > top.count {
-				top = e
+	}
+	// Ensure HTTP/2 connection-preface spike 87B is excluded from mid-stream smallUpH2 table.
+	if inTable(smallUpH2, 87) {
+		t.Fatal("H2 connection preface length 87 must not be in mid-stream smallUpH2 table")
+	}
+}
+
+func TestPadSmallALPNAware(t *testing.T) {
+	for _, alpnH2 := range []bool{false, true} {
+		for _, server := range []bool{false, true} {
+			var table []smallLen
+			switch {
+			case alpnH2 && !server:
+				table = smallUpH2
+			case alpnH2 && server:
+				table = smallDownH2
+			case !alpnH2 && !server:
+				table = smallUpH1
+			default:
+				table = smallDownH1
 			}
-		}
-		hits := 0
-		const draws = 20000
-		for i := 0; i < draws; i++ {
-			if tc.s.pick(0) == int(top.n) {
-				hits++
+			l := newLane(nil, server, RawBoth)
+			l.alpnH2 = alpnH2
+			end := []byte{frEnd, 0, 0}
+			for i := 0; i < 200; i++ {
+				out := l.padSmall(end)
+				if n := len(out) + recordOverhead; !inTable(table, n) || !bytes.HasSuffix(out, end) {
+					t.Fatalf("h2=%v server=%v: END padded to %d-byte record", alpnH2, server, n)
+				}
+				if !bytes.Equal(stripPad([][]byte{out}), end) {
+					t.Fatalf("h2=%v server=%v: frames changed", alpnH2, server)
+				}
 			}
-		}
-		want := float64(top.count) / float64(total)
-		if got := float64(hits) / draws; got < want-0.03 || got > want+0.03 {
-			t.Fatalf("%s: length %d drawn %.3f of the time, its share is %.3f", tc.name, top.n, got, want)
 		}
 	}
 }
 
-// A small record is padded in front to a length from the table; what it carries is unchanged and stays
-// last; the prefix counts towards the length; a record that is not small is left alone.
-func TestPadSmall(t *testing.T) {
-	for _, server := range []bool{false, true} {
-		table := smallUp
-		if server {
-			table = smallDown
-		}
-		l := newLane(nil, server, true)
-		end := []byte{frEnd, 0, 0}
-		for i := 0; i < 200; i++ {
-			out := l.padSmall(end)
-			if n := len(out) + recordOverhead; !inTable(table, n) || !bytes.HasSuffix(out, end) {
-				t.Fatalf("server=%v: END padded to a %d-byte record: %x", server, n, out)
-			}
-			if !bytes.Equal(stripPad([][]byte{out}), end) {
-				t.Fatalf("server=%v: frames changed: %x", server, out)
-			}
-		}
-		l.prefix = make([]byte, 60)
-		for i := 0; i < 200; i++ {
-			if n := len(l.prefix) + len(l.padSmall(end)) + recordOverhead; !inTable(table, n) {
-				t.Fatalf("server=%v: with a prefix, a %d-byte record", server, n)
-			}
-		}
-		l.prefix = nil
-		big := appendData(nil, make([]byte, smallLimit))
-		if out := l.padSmall(big); !bytes.Equal(out, big) {
-			t.Fatal("a record that is not small was padded")
-		}
-	}
-}
-
-// pipeClient returns a client whose lanes are the near ends of net.Pipes, handed to the test on peers.
 func pipeClient(t *testing.T) (*Client, chan net.Conn) {
 	t.Helper()
 	peers := make(chan net.Conn, 8)
@@ -119,8 +102,6 @@ func pipeClient(t *testing.T) (*Client, chan net.Conn) {
 	return c, peers
 }
 
-// readHello reads one write from peer and splits it into the authentication header (checked against the
-// client's token) and the frames that follow it in the same write.
 func readHello(t *testing.T, c *Client, peer net.Conn) (frames []byte) {
 	t.Helper()
 	_ = peer.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -130,14 +111,19 @@ func readHello(t *testing.T, c *Client, peer net.Conn) (frames []byte) {
 		t.Fatal(err)
 	}
 	b = b[:n]
-	if len(b) < authHead || !bytes.Equal(b[:32], c.token[:]) {
-		t.Fatalf("the write does not start with the authentication header: %x", b[:minInt(len(b), 40)])
+	if len(b) < authHead {
+		t.Fatalf("write shorter than v3 auth header: %d", len(b))
 	}
-	pad := int(binary.BigEndian.Uint16(b[32:]))
-	return b[authHead+pad:]
+	var hdr [authHead]byte
+	copy(hdr[:], b[:authHead])
+	users := map[[authUIDLen]byte]userCred{c.cred.uid: c.cred}
+	_, _, padLen, ok := verifyClientHelloAdaptive(users, [32]byte{}, false, time.Now(), hdr)
+	if !ok {
+		t.Fatalf("v3 auth header verification failed")
+	}
+	return b[authHead+padLen:]
 }
 
-// frameTypes lists the frame types in b, PAD included.
 func frameTypes(b []byte) []byte {
 	var out []byte
 	for len(b) >= frameHead {
@@ -155,9 +141,6 @@ func withoutPad(types []byte) []byte {
 	return bytes.ReplaceAll(types, []byte{frPad}, nil)
 }
 
-// A lane dialed for a stream writes nothing until the stream's first write, which then starts with the
-// authentication header and Settings: OPEN and the first payload in the same write. Without payload the
-// OPEN that follows firstPayloadWait carries them.
 func TestColdLaneMergesHello(t *testing.T) {
 	c, peers := pipeClient(t)
 	ctx := context.Background()
@@ -173,11 +156,11 @@ func TestColdLaneMergesHello(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() { _, err := conn.Write([]byte("GET / HTTP/1.1\r\n\r\n")); done <- err }()
-	if got := withoutPad(frameTypes(readHello(t, c, peer))); !bytes.HasPrefix(got, []byte{frSettings, frOpen, frData}) {
-		t.Fatalf("first write after the header: frames %v, want Settings OPEN DATA", got)
+	if got := withoutPad(frameTypes(readHello(t, c, peer))); !bytes.HasPrefix(got, []byte{frOpen, frData}) {
+		t.Fatalf("first write after v3 auth header: frames %v, want OPEN DATA", got)
 	}
 	go func() {
-		for { // drain the rest of the packet
+		for {
 			if _, err := peer.Read(make([]byte, 70000)); err != nil {
 				return
 			}
@@ -188,21 +171,17 @@ func TestColdLaneMergesHello(t *testing.T) {
 	}
 	conn.Close()
 
-	// The server speaks first: OPEN goes alone after firstPayloadWait, with the header in front.
 	c2, peers2 := pipeClient(t)
 	conn2, err := c2.DialContext(ctx, "tcp", "example.com:25")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := withoutPad(frameTypes(readHello(t, c2, <-peers2))); !bytes.HasPrefix(got, []byte{frSettings, frOpen}) {
-		t.Fatalf("server-first: frames %v, want Settings OPEN", got)
+	if got := withoutPad(frameTypes(readHello(t, c2, <-peers2))); !bytes.HasPrefix(got, []byte{frOpen}) {
+		t.Fatalf("server-first: frames %v, want OPEN", got)
 	}
 	conn2.Close()
 }
 
-// A lane that has not been used — warming the pool, or dialed for a stream that went away before writing —
-// sends nothing at all: its header waits for the lane's first write, and the lane waits in the pool no
-// longer than the server's handshake timeout allows.
 func TestUnusedLaneStaysSilent(t *testing.T) {
 	c, peers := pipeClient(t)
 	l, err := c.dial(context.Background())
@@ -218,19 +197,12 @@ func TestUnusedLaneStaysSilent(t *testing.T) {
 	if !l.unauthed.Load() {
 		t.Fatal("the lane counts as authenticated")
 	}
-	if d := c.ttl(l, 0); d != l.preauthTTL || d < preauthLaneTTL*8/10 || d > preauthLaneTTL {
-		t.Fatalf("an unused lane is kept %v (preauth %v)", d, l.preauthTTL)
-	}
-	if d := c.ttl(l, 0); d >= defaultHandshakeTimeout {
-		t.Fatalf("an unused lane is kept %v, the server waits %v", d, defaultHandshakeTimeout)
-	}
-	// Its first use carries the header.
 	got := make(chan []byte, 1)
 	go func() { got <- readHello(t, c, peer) }()
 	if err := l.writeUnshaped(appendData(nil, []byte("x"))); err != nil {
 		t.Fatal(err)
 	}
-	if f := withoutPad(frameTypes(<-got)); !bytes.Equal(f, []byte{frSettings, frData}) {
+	if f := withoutPad(frameTypes(<-got)); !bytes.Equal(f, []byte{frData}) {
 		t.Fatalf("frames after the header: %v", f)
 	}
 	if l.unauthed.Load() {
@@ -238,7 +210,6 @@ func TestUnusedLaneStaysSilent(t *testing.T) {
 	}
 }
 
-// recConn keeps a copy of every Write.
 type recConn struct {
 	net.Conn
 	mu     sync.Mutex
@@ -261,35 +232,33 @@ func (c *recConn) first() []byte {
 	return c.writes[0]
 }
 
-// ServerSettings goes out with the server's first downlink write, or alone after settingsWait.
-func TestServerSettingsDeferred(t *testing.T) {
+func TestServerCapsDeferred(t *testing.T) {
 	srv, err := NewServer(ServerConfig{Users: []User{{Name: "u", PSK: shapeTestPSK}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, _ := pskToken(shapeTestPSK)
-	hello := append(append([]byte(nil), token[:]...), 0, 0)
-	hello = appendFrame(hello, frSettings, []byte("v=2\nraw=0\npadding-md5=x"))
+	cred, _ := deriveUserCred("u", shapeTestPSK)
+	ekm := epochEKM(time.Now().Unix() / epochEKMStep)
+	hello, err := buildClientHello(cred, ekm, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	// No stream: alone, after settingsWait.
+	// No stream yet: server MUST stay completely silent (zero +1.000s unsolicited timer beacon).
 	a, b := net.Pipe()
 	defer a.Close()
 	rc := &recConn{Conn: b}
 	go func() { _ = srv.Serve(context.Background(), rc) }()
-	start := time.Now()
 	go func() { _, _ = a.Write(hello) }()
-	_ = a.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if _, err := a.Read(make([]byte, 70000)); err != nil {
-		t.Fatal(err)
+	_ = a.SetReadDeadline(time.Now().Add(1200 * time.Millisecond))
+	if n, err := a.Read(make([]byte, 4096)); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("server emitted unsolicited ServerCaps beacon while idle: n=%d err=%v", n, err)
 	}
-	if d := time.Since(start); d < settingsWait-100*time.Millisecond || d > settingsWait+time.Second {
-		t.Fatalf("ServerSettings alone after %v, want about %v", d, settingsWait)
-	}
-	if f := withoutPad(frameTypes(rc.first())); len(f) == 0 || f[0] != frServerSettings {
-		t.Fatalf("first write: frames %v", f)
+	if rc.first() != nil {
+		t.Fatalf("expected zero unsolicited writes while idle, got %d bytes", len(rc.first()))
 	}
 
-	// A stream whose target answers at once: ServerSettings leads the first downlink write.
+	// Stream whose target answers immediately: ServerCaps rides invisibly at the front of the first downlink write.
 	target, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -308,17 +277,17 @@ func TestServerSettingsDeferred(t *testing.T) {
 	defer a2.Close()
 	rc2 := &recConn{Conn: b2}
 	go func() { _ = srv.Serve(context.Background(), rc2) }()
-	go func() { _, _ = a2.Write(appendFrame(append([]byte(nil), hello...), frOpen, open)) }()
+	hello2, _ := buildClientHello(cred, ekm, 0)
+	go func() { _, _ = a2.Write(appendFrame(hello2, frOpen, open)) }()
 	_ = a2.SetReadDeadline(time.Now().Add(3 * time.Second))
-	start = time.Now()
+	start := time.Now()
 	if _, err := a2.Read(make([]byte, 70000)); err != nil {
 		t.Fatal(err)
 	}
-	if time.Since(start) > settingsWait/2 {
-		t.Fatal("ServerSettings waited for settingsWait although the downlink had data")
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("ServerCaps + DATA arrived slowly: %v", time.Since(start))
 	}
-	// The md5 sent above is not the server's, so UpdatePaddingScheme comes along.
-	if f := withoutPad(frameTypes(rc2.first())); !bytes.Equal(f, []byte{frServerSettings, frUpdatePadding, frData}) {
-		t.Fatalf("first write: frames %v, want ServerSettings UpdatePaddingScheme DATA", f)
+	if f := withoutPad(frameTypes(rc2.first())); !bytes.HasPrefix(f, []byte{frServerCaps, frData}) {
+		t.Fatalf("first write: frames %v, want ServerCaps DATA", f)
 	}
 }

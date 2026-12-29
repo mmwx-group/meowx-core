@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/metacubex/mihomo/common/once"
@@ -32,7 +31,8 @@ type MiuOption struct {
 	Server                   string         `proxy:"server"`
 	Port                     int            `proxy:"port"`
 	PSK                      string         `proxy:"psk"`
-	PaddingScheme            []string       `proxy:"padding-scheme,omitempty"` // 显式初始方案（按行）；空=按 PSK 派生
+	PaddingScheme            []string       `proxy:"padding-scheme,omitempty"` // 兼容旧订阅字段，Miu v3 忽略
+	RawMode                  string         `proxy:"raw-mode,omitempty"`       // Ghost RAW 模式：both（默认）/ down-only / off
 	ALPN                     []string       `proxy:"alpn,omitempty"`
 	SNI                      string         `proxy:"sni,omitempty"`
 	ServerName               string         `proxy:"servername,omitempty"`
@@ -177,13 +177,18 @@ func NewMiu(option MiuOption) (*Miu, error) {
 		Reality:           realityConfig,
 	}
 
+	rawMode, err := miu.ParseRawMode(option.RawMode)
+	if err != nil {
+		return nil, err
+	}
+
 	outbound.client, err = miu.NewClient(miu.ClientConfig{
-		PSK:           option.PSK,
-		Dial:          outbound.dialLane,
-		LaneIdle:      time.Duration(option.IdleSessionTimeout) * time.Second,
-		MinIdle:       option.MinIdleSession,
-		DisableRaw:    !miuRawUsable(),
-		PaddingScheme: strings.Join(option.PaddingScheme, "\n"),
+		PSK:        option.PSK,
+		Dial:       outbound.dialLane,
+		LaneIdle:   time.Duration(option.IdleSessionTimeout) * time.Second,
+		MinIdle:    option.MinIdleSession,
+		RawMode:    rawMode,
+		DisableRaw: !miuRawUsable(),
 	})
 	if err != nil {
 		return nil, err

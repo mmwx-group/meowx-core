@@ -53,7 +53,15 @@ func (pd mieruPacketDialer) ListenPacket(ctx context.Context, network, laddr, ra
 	if err != nil {
 		return nil, fmt.Errorf("invalid address %s: %w", raddr, err)
 	}
-	return pd.Dialer.ListenPacket(ctx, network, laddr, rAddrPort)
+	pc, err := pd.Dialer.ListenPacket(ctx, network, laddr, rAddrPort)
+	if err != nil {
+		return nil, err
+	}
+	// 只预读 Mieru 自有的原生 UDP 套接字。经其他代理拨号的封装连接保留原有收包方式。
+	if udp, ok := pc.(*net.UDPConn); ok {
+		return newMieruUDPConn(udp), nil
+	}
+	return pc, nil
 }
 
 type mieruDNSResolver struct {

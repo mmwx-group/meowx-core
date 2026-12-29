@@ -1255,6 +1255,23 @@ proxies: # socks5
     # private-key: ./client.key # 证书对应的私钥 PEM 格式，或者私钥路径
     # fast-open: true # 支持 TCP 快速打开，默认为 false
 
+  # xwan：自研的抗丢包协议（QUIC，外观是 HTTP/3），服务端只有妙妙屋X 的内嵌 xray
+  - name: "xwan"
+    type: xwan
+    server: server.com
+    port: 443
+    # ports: 1000,2000-3000,5000 # 端口跳跃
+    # hop-interval: 15
+    # up 和 down 不写则自动找速率
+    # up: "30 Mbps"
+    # down: "200 Mbps"
+    password: yourpassword
+    # obfs: quic # salamander、aes（全随机字节）、quic、stun、dtls、ascii（开头是可打印字符），要和服务端一致
+    # obfs-password: yourpassword
+    # sni: server.com
+    # skip-cert-verify: false
+    # fingerprint: xxxx
+
   #hysteria2
   - name: "hysteria2"
     type: hysteria2

@@ -8,11 +8,13 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
+	"github.com/metacubex/mihomo/component/netreset"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/tuic/common"
 	congestion "github.com/metacubex/mihomo/transport/tuic/congestion_v2"
@@ -35,9 +37,12 @@ type Xwan struct {
 	ports     []uint16
 	hop       utils.Range[uint64] // 秒
 
-	lock    chan struct{} // 拿着才能动 session 和 closed
-	session *xwan.Client
-	closed  bool
+	unregisterReset func()
+	lock            chan struct{} // 同一个节点只拨一次，等待者可单独取消
+	mu              sync.Mutex    // 换网时不等正在进行的握手
+	cancelDial      context.CancelFunc
+	session         *xwan.Client
+	closed          bool
 }
 
 type XwanOption struct {
@@ -128,6 +133,7 @@ func NewXwan(option XwanOption) (*Xwan, error) {
 	if option.Port == 0 && len(outbound.ports) == 0 {
 		return nil, errors.New("invalid port")
 	}
+	outbound.unregisterReset = netreset.Register(func() { _ = outbound.resetSession(false) })
 	return outbound, nil
 }
 
@@ -138,12 +144,19 @@ func (x *Xwan) client(ctx context.Context) (*xwan.Client, error) {
 	case x.lock <- struct{}{}:
 		defer func() { <-x.lock }()
 	}
+	x.mu.Lock()
 	if x.closed {
+		x.mu.Unlock()
 		return nil, net.ErrClosed
 	}
-	if x.session != nil && x.session.Context().Err() == nil {
-		return x.session, nil
+	if s := x.session; s != nil && s.Context().Err() == nil {
+		x.mu.Unlock()
+		return s, nil
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	x.cancelDial = cancel
+	x.mu.Unlock()
 	session, err := xwan.NewClient(ctx, xwan.ClientConfig{
 		Password: x.option.Password,
 		Rate:     int64(utils.StringToBps(x.option.Down)) * 8,
@@ -155,7 +168,15 @@ func (x *Xwan) client(ctx context.Context) (*xwan.Client, error) {
 			return congestion.NewBrutalSender(min(up, uint64(accept)/8))
 		},
 	}, x.tlsConfig, xwan.QUICConfig(), x.dial)
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.cancelDial = nil
 	if err != nil {
+		return nil, err
+	}
+	// 换网通知可能和握手成功同时到，不能把旧会话放回去。
+	if err := ctx.Err(); err != nil {
+		_ = session.Close()
 		return nil, err
 	}
 	x.session = session
@@ -266,11 +287,23 @@ func (x *Xwan) ProxyInfo() C.ProxyInfo {
 
 // Close implements C.ProxyAdapter
 func (x *Xwan) Close() error {
-	x.lock <- struct{}{}
-	defer func() { <-x.lock }()
-	x.closed = true
-	if x.session != nil {
-		return x.session.Close()
+	x.unregisterReset()
+	return x.resetSession(true)
+}
+
+func (x *Xwan) resetSession(closing bool) error {
+	x.mu.Lock()
+	if closing {
+		x.closed = true
+	}
+	if x.cancelDial != nil {
+		x.cancelDial()
+	}
+	old := x.session
+	x.session = nil
+	x.mu.Unlock()
+	if old != nil {
+		return old.Close()
 	}
 	return nil
 }

@@ -1,6 +1,7 @@
 package miu
 
 import (
+	"context"
 	"net"
 	"testing"
 	"time"
@@ -52,5 +53,52 @@ func TestTakeIdleUnusedLaneWithPendingBytes(t *testing.T) {
 		srv.Close()
 		conn.Close()
 		ln.Close()
+	}
+}
+
+// Reusing a lane after FIN can lose the first operation, which must never be replayed.
+func TestIdleSocketSeesPeerClose(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	client, err := net.Dial("tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	server, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	if alive, pending := connAlive(client); !alive || pending {
+		t.Fatalf("fresh idle socket: alive=%v pending=%v", alive, pending)
+	}
+	if err := server.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		if alive, _ := connAlive(client); !alive {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("idle socket missed FIN")
+		}
+	}
+}
+
+func TestNetworkChangeIgnoresLateDialFailure(t *testing.T) {
+	c := &Client{}
+	c.cfg.Dial = func(context.Context) (net.Conn, error) {
+		c.ResetNetwork()
+		return nil, net.ErrClosed
+	}
+	if _, err := c.dial(context.Background()); err != net.ErrClosed {
+		t.Fatalf("unexpected dial result: %v", err)
+	}
+	if c.dialFails.Load() != 0 || c.backoffUntil.Load() != 0 {
+		t.Fatal("failure from the previous network slowed down the new one")
 	}
 }

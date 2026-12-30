@@ -32,6 +32,7 @@ type lane struct {
 	peerRaw      atomic.Bool
 	server       bool
 	client       *Client
+	network      uint64 // network on which the client dial started
 
 	wmu      sync.Mutex
 	prefix   []byte // deferred auth header (client) or ServerCaps (server), flushed strictly on first real write (zero timer beacons)

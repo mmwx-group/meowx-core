@@ -67,6 +67,7 @@ type Client struct {
 	cred userCred
 
 	mu           sync.Mutex
+	network      uint64
 	idle         []idleLane
 	pending      int
 	lastOpen     time.Time
@@ -180,7 +181,17 @@ func (c *Client) waitDialBackoff(ctx context.Context) error {
 	}
 }
 
-func (c *Client) recordDialFailure(ctx context.Context) {
+func (c *Client) recordDialResult(ctx context.Context, network uint64, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if network != c.network {
+		return
+	}
+	if ok {
+		c.dialFails.Store(0)
+		c.backoffUntil.Store(0)
+		return
+	}
 	// Local caller cancellation is not a network/censor disruption.
 	if ctx.Err() != nil {
 		return
@@ -203,9 +214,12 @@ func (c *Client) dial(ctx context.Context) (*lane, error) {
 	if err := c.waitDialBackoff(ctx); err != nil {
 		return nil, err
 	}
+	c.mu.Lock()
+	network := c.network
+	c.mu.Unlock()
 	conn, err := c.cfg.Dial(ctx)
 	if err != nil {
-		c.recordDialFailure(ctx)
+		c.recordDialResult(ctx, network, false)
 		return nil, err
 	}
 	// A custom dialer may return a lazy TLS client, or negotiate TLS 1.2.
@@ -213,28 +227,28 @@ func (c *Client) dial(ctx context.Context) (*lane, error) {
 	if hc, ok := conn.(interface{ HandshakeContext(context.Context) error }); ok {
 		if err := hc.HandshakeContext(ctx); err != nil {
 			conn.Close()
-			c.recordDialFailure(ctx)
+			c.recordDialResult(ctx, network, false)
 			return nil, err
 		}
 	}
 	ver, isTLS := tlsConnVersion(conn)
 	if isTLS && ver != tls.VersionTLS13 {
 		conn.Close()
-		c.recordDialFailure(ctx)
+		c.recordDialResult(ctx, network, false)
 		return nil, errors.New("miu: outer TLS 1.3 required")
 	}
 	ekm, exported := channelBindingForWrite(conn, time.Now())
 	if isTLS && !exported {
 		conn.Close()
-		c.recordDialFailure(ctx)
+		c.recordDialResult(ctx, network, false)
 		return nil, errors.New("miu: TLS exporter unavailable")
 	}
-	c.dialFails.Store(0)
-	c.backoffUntil.Store(0)
+	c.recordDialResult(ctx, network, true)
 
 	rawMode := resolveRawMode(c.cfg.RawMode, c.cfg.DisableRaw)
 	l := newLane(conn, false, rawMode)
 	l.client = c
+	l.network = network
 	hello, err := buildClientHello(c.cred, ekm, l.capFlags())
 	if err != nil {
 		conn.Close()
@@ -330,6 +344,11 @@ func (c *Client) get(ctx context.Context) (l *lane, pooled, used bool, err error
 	l, used = c.takeIdle(now)
 
 	c.mu.Lock()
+	// A reset may have arrived while takeIdle was checking the socket.
+	var stale *lane
+	if l != nil && l.network != c.network {
+		stale, l = l, nil
+	}
 	burst := !c.lastOpen.IsZero() && now.Sub(c.lastOpen) <= laneBurstWindow
 	c.lastOpen = now
 	warm := 0
@@ -341,6 +360,9 @@ func (c *Client) get(ctx context.Context) (l *lane, pooled, used bool, err error
 		c.pending += warm
 	}
 	c.mu.Unlock()
+	if stale != nil {
+		stale.close()
+	}
 	for i := 0; i < warm; i++ {
 		go func() {
 			dctx, cancel := context.WithTimeout(context.Background(), defaultDialTimeout)
@@ -376,7 +398,7 @@ func (c *Client) put(l *lane, used bool) {
 	var evict *lane
 	now := time.Now()
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || l.network != c.network {
 		c.mu.Unlock()
 		l.close()
 		return
@@ -441,9 +463,21 @@ func (c *Client) sweep() {
 	}
 }
 
-// CloseIdle closes every idle lane (e.g. after a network interface switch).
-func (c *Client) CloseIdle() {
+// ResetNetwork invalidates idle lanes as well as lanes still dialing or
+// draining. Active streams finish normally and cannot repopulate the pool.
+func (c *Client) ResetNetwork() { c.closeIdle(true) }
+
+// CloseIdle closes the lanes currently in the idle pool.
+func (c *Client) CloseIdle() { c.closeIdle(false) }
+
+func (c *Client) closeIdle(reset bool) {
 	c.mu.Lock()
+	if reset {
+		c.network++
+		c.lastOpen = time.Time{}
+		c.dialFails.Store(0)
+		c.backoffUntil.Store(0)
+	}
 	idle := c.idle
 	c.idle = nil
 	if c.sweepTimer != nil {

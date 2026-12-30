@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/once"
+	"github.com/metacubex/mihomo/component/netreset"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -20,9 +21,10 @@ import (
 
 type Miu struct {
 	*Base
-	client    *miu.Client
-	option    *MiuOption
-	tlsConfig *vmess.TLSConfig
+	client          *miu.Client
+	option          *MiuOption
+	tlsConfig       *vmess.TLSConfig
+	unregisterReset func()
 }
 
 type MiuOption struct {
@@ -90,6 +92,7 @@ func (m *Miu) ProxyInfo() C.ProxyInfo {
 
 // Close implements C.ProxyAdapter
 func (m *Miu) Close() error {
+	m.unregisterReset()
 	return m.client.Close()
 }
 
@@ -195,5 +198,6 @@ func NewMiu(option MiuOption) (*Miu, error) {
 	if err != nil {
 		return nil, err
 	}
+	outbound.unregisterReset = netreset.Register(outbound.client.ResetNetwork)
 	return outbound, nil
 }

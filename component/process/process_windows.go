@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -77,18 +78,29 @@ func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string
 
 	var class int
 	var fn uintptr
+	var table *transportTable
 	switch network {
 	case TCP:
 		fn = getExTCPTable
 		class = tcpTablePidConn
+		table = &tcp4Table
+		if family == windows.AF_INET6 {
+			table = &tcp6Table
+		}
 	case UDP:
 		fn = getExUDPTable
 		class = udpTablePid
+		table = &udp4Table
+		if family == windows.AF_INET6 {
+			table = &udp6Table
+		}
 	default:
 		return 0, "", ErrInvalidNetwork
 	}
 
-	buf, err := getTransportTable(fn, family, class)
+	buf, err := table.snapshot(table.started.Load(), func(hint int) ([]byte, error) {
+		return getTransportTable(fn, family, class, hint)
+	})
 	if err != nil {
 		return 0, "", err
 	}
@@ -177,8 +189,37 @@ func newSearcher(isV4, isTCP bool) *searcher {
 	}
 }
 
-func getTransportTable(fn uintptr, family int, class int) ([]byte, error) {
-	for size, buf := uint32(8), make([]byte, 8); ; {
+// Windows enumerates the entire socket table for every query, including the
+// initial size probe. Share a scan among lookups already waiting when it starts.
+// A socket accepted during a scan must wait for a newer one, even on port reuse.
+type transportTable struct {
+	started atomic.Uint64
+	mu      sync.Mutex
+	buf     []byte
+	err     error
+}
+
+var tcp4Table, tcp6Table, udp4Table, udp6Table transportTable
+
+func (t *transportTable) snapshot(after uint64, query func(int) ([]byte, error)) ([]byte, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.started.Load() == after {
+		t.started.Add(1)
+		// Earlier readers may still be searching the previous buffer.
+		t.buf, t.err = query(len(t.buf))
+	}
+	return t.buf, t.err
+}
+
+func getTransportTable(fn uintptr, family int, class int, hint int) ([]byte, error) {
+	const slack = 4096
+	if hint < slack {
+		hint = slack
+	}
+	for {
+		buf := make([]byte, hint)
+		size := uint32(len(buf))
 		ptr := unsafe.Pointer(&buf[0])
 		err, _, _ := syscall.Syscall6(fn, 6, uintptr(ptr), uintptr(unsafe.Pointer(&size)), 0, uintptr(family), uintptr(class), 0)
 
@@ -186,7 +227,8 @@ func getTransportTable(fn uintptr, family int, class int) ([]byte, error) {
 		case 0:
 			return buf, nil
 		case uintptr(syscall.ERROR_INSUFFICIENT_BUFFER):
-			buf = make([]byte, size)
+			// Allow for new connections between sizing and reading the table.
+			hint = int(size) + slack
 		default:
 			return nil, fmt.Errorf("syscall error: %d", err)
 		}

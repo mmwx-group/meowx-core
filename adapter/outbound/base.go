@@ -361,6 +361,12 @@ func NewPacketConn(pc net.PacketConn, a ProxyAdapter) C.PacketConn {
 	default:
 		epc = N.NewDeadlineEnhancePacketConn(epc) // most conn from outbound can't handle readDeadline correctly
 	}
+	return packetConnWithDeadline(epc, a)
+}
+
+// packetConnWithDeadline wraps a packet reader that already supports read
+// deadlines, including changes to a pending read.
+func packetConnWithDeadline(epc N.EnhancePacketConn, a ProxyAdapter) C.PacketConn {
 	cpc := &packetConn{epc, nil, nil, a.Name(), utils.NewUUIDV4().String(), a.Addr(), a.ResolveUDP}
 	cpc.AppendToChains(a)
 	return cpc

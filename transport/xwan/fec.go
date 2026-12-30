@@ -36,9 +36,10 @@ func slidingCoeff(serial uint32, distance int, sparse bool) byte {
 // slidingHistEntry is one symbol that arrived or was solved, or one known to be missing:
 // then data is nil and col is its column.
 type slidingHistEntry struct {
-	id   int
-	col  int
-	data []byte
+	id     int
+	col    int
+	data   *[symbolSize]byte
+	packet *[maxDatagram]byte // only for a full original owned by the decoder
 }
 
 // slidingRow is one equation over missing symbols: the sum of coef[i] times the symbol of
@@ -82,6 +83,9 @@ type slidingDecoder struct {
 func (d *slidingDecoder) clearBefore(id int) {
 	for ; d.kept < id; d.kept++ {
 		if h := &d.history[d.kept%len(d.history)]; h.id == d.kept {
+			if h.packet != nil {
+				receivePackets.Put(h.packet)
+			}
 			*h = slidingHistEntry{}
 		}
 	}
@@ -104,7 +108,7 @@ func (d *slidingDecoder) original(id int, b []byte, deliver func(int, []byte)) {
 	}
 	missing := h.id == id && id < d.end
 	col := h.col
-	*h = slidingHistEntry{id: id, data: b}
+	*h = slidingHistEntry{id: id, data: (*[symbolSize]byte)(b)}
 	deliver(id, b)
 	if !missing {
 		return // no check has covered it yet
@@ -143,7 +147,7 @@ func (d *slidingDecoder) settle(i int, p *slidingRow, deliver func(int, []byte))
 }
 
 func (d *slidingDecoder) solved(id int, b []byte, deliver func(int, []byte)) {
-	d.history[id%len(d.history)] = slidingHistEntry{id: id, data: b}
+	d.history[id%len(d.history)] = slidingHistEntry{id: id, data: (*[symbolSize]byte)(b)}
 	deliver(id, b)
 }
 
@@ -179,7 +183,7 @@ func (d *slidingDecoder) check(serial uint32, end, span int, sparse bool, floor 
 			lo = d.extend(lo, h.col, hi)
 			d.coef[len(d.coef)-1-hi+lo] = c
 		default:
-			d.terms = append(d.terms, gfTerm{h.data, c})
+			d.terms = append(d.terms, gfTerm{h.data[:], c})
 		}
 	}
 	if hi < 0 {

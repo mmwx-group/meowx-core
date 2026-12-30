@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	qcc "github.com/metacubex/mihomo/transport/tuic/congestion_v2"
 	quic "github.com/metacubex/quic-go"
 	"github.com/metacubex/quic-go/congestion"
 	"github.com/metacubex/quic-go/http3"
@@ -120,11 +121,13 @@ type Server struct {
 
 type serverSession struct {
 	*Server
-	conn *quic.Conn
-	mu   sync.Mutex
-	user any
-	box  *outbox // nil until the client is authenticated
-	udp  *udpMux
+	conn         *quic.Conn
+	mu           sync.Mutex
+	user         any
+	watchUDP     atomic.Bool // observe initial loss until a controller takes over
+	pendingPacer *pacer      // installed at the first stream, under mu
+	box          *outbox     // nil until the client is authenticated
+	udp          *udpMux
 
 	begun [1024]uint64           // at stream number modulo 1024: the last one that has begun, + 1
 	early map[uint64]*ServerConn // those whose stream has not come
@@ -180,10 +183,22 @@ func (h *serverSession) start(rate int64, window, first uint64, who memoryKey) {
 	if h.Rate > 0 && (rate == 0 || h.Rate < rate) {
 		rate = h.Rate
 	}
-	pilot, pace := steer(h.conn, rate)
+	pilot, pace := newStreamPacer(h.conn, rate)
+	// Pure UDP uses QUIC datagrams. It never starts the reliable sender or
+	// feeds its rate estimator, so leave QUIC's ACK-based control in charge
+	// until the first stream. Explicit rate settings keep their original path.
+	if rate == 0 && h.HandleUDP != nil {
+		h.pendingPacer = pace
+		h.watchUDP.Store(true)
+	} else {
+		h.conn.SetCongestionControl(pace)
+	}
 	// A downstream application can use a QUIC library without this extension.
 	if q, ok := any(h.conn).(interface{ EnableDatagramBatching() }); ok {
 		q.EnableDatagramBatching()
+	}
+	if h.HandleUDP != nil {
+		enableUDPReceiveYield(h.conn)
 	}
 	h.box = newOutbox(window, first)
 	stats := h.Stats
@@ -199,7 +214,12 @@ func (h *serverSession) start(rate int64, window, first uint64, who memoryKey) {
 		send: func(b []byte) error {
 			err := h.conn.SendDatagram(b)
 			if err == nil {
-				h.box.other.Add(int64(len(b) + 52))
+				wire := int64(len(b) + 52)
+				total := h.box.other.Add(wire)
+				// Sample once per 4 KiB rather than on every datagram.
+				if total%4096 < wire && h.watchUDP.Load() {
+					h.checkUDPLoss()
+				}
 			}
 			return err
 		}}
@@ -238,6 +258,21 @@ func (h *serverSession) start(rate int64, window, first uint64, who memoryKey) {
 			}
 		}
 	}()
+}
+
+// A pure datagram responder can stall both reads and writes as losses
+// collapse its send window. Keep QUIC's existing controller on clean
+// paths. An isolated loss (e.g. an MTU probe) need not change it either.
+// Serialize handover against the first stream and simultaneous responders.
+func (h *serverSession) checkUDPLoss() {
+	if h.conn.ConnectionStats().PacketsLost < 2 || !h.watchUDP.Swap(false) {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.pendingPacer != nil {
+		h.conn.SetCongestionControl(qcc.NewBbrSender(qcc.GetInitialPacketSize(h.conn), 32, ""))
+	}
 }
 
 // dispatch takes the QUIC streams that are not HTTP/3's.
@@ -332,6 +367,12 @@ func (h *serverSession) request(b []byte) {
 
 // begin starts to serve a connection. Its stream follows with attach.
 func (h *serverSession) begin(id uint64, addr string) *ServerConn {
+	if h.pendingPacer != nil {
+		h.watchUDP.Store(false)
+		h.box.other.Store(0) // prior UDP was already paced by QUIC
+		h.conn.SetCongestionControl(h.pendingPacer)
+		h.pendingPacer = nil
+	}
 	last := &h.begun[id%uint64(len(h.begun))]
 	*last = max(*last, id+1)
 	c := &ServerConn{Addr: addr, conn: h.conn, came: make(chan struct{})}
@@ -697,8 +738,19 @@ func appendRequest(b []byte, id uint64, addr string) []byte {
 	return append(appendVarint(b, uint64(len(addr))), addr...)
 }
 
+// Only opt in on connections serving UDP. Other QUIC implementations
+// can continue to use their default receive scheduling.
+func enableUDPReceiveYield(c *quic.Conn) {
+	if q, ok := any(c).(interface{ EnableDatagramReceiveYield() }); ok {
+		q.EnableDatagramReceiveYield()
+	}
+}
+
 // ListenPacket begins a UDP session.
-func (c *Client) ListenPacket() (*PacketConn, error) { return c.udp.dial() }
+func (c *Client) ListenPacket() (*PacketConn, error) {
+	enableUDPReceiveYield(c.conn)
+	return c.udp.dial()
+}
 
 // ClientConn is a connection through the server.
 type ClientConn struct {

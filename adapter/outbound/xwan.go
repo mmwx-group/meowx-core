@@ -275,7 +275,9 @@ func (x *Xwan) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C
 	if err != nil {
 		return nil, err
 	}
-	return NewPacketConn(xwanPacketConn{pc}, x), nil
+	// XWAN wakes blocked reads on deadline changes. A second deadline
+	// pipe would allocate a goroutine and a full-size read buffer per packet.
+	return packetConnWithDeadline(xwanPacketConn{pc}, x), nil
 }
 
 // ProxyInfo implements C.ProxyAdapter
@@ -312,13 +314,20 @@ func (x *Xwan) resetSession(closing bool) error {
 type xwanPacketConn struct{ *xwan.PacketConn }
 
 func (c xwanPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	data, _, from, err := c.WaitReadFrom()
+	return copy(b, data), from, err
+}
+
+// ReadPacket transfers the payload to the caller, so no release callback
+// or intermediate receive buffer is needed.
+func (c xwanPacketConn) WaitReadFrom() ([]byte, func(), net.Addr, error) {
 	for {
 		data, from, err := c.ReadPacket()
 		if err != nil {
-			return 0, nil, err
+			return nil, nil, nil, err
 		}
 		if addr, err := netip.ParseAddrPort(from); err == nil {
-			return copy(b, data), net.UDPAddrFromAddrPort(addr), nil
+			return data, nil, net.UDPAddrFromAddrPort(addr), nil
 		}
 	}
 }

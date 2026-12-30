@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -175,5 +176,58 @@ func TestXwanRefused(t *testing.T) {
 		if _, err := NewXwan(bad); err == nil {
 			t.Errorf("accepted: %+v", bad)
 		}
+	}
+}
+
+func TestXwanPacketDeadlineAndOwnership(t *testing.T) {
+	port, fingerprint := startXwan(t, "", "")
+	proxy, err := NewXwan(XwanOption{Name: "x", Server: "127.0.0.1", Port: port, Password: "secret", Fingerprint: fingerprint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pc, err := proxy.ListenPacketContext(ctx, &C.Metadata{NetWork: C.UDP, DstIP: netip.MustParseAddr("203.0.113.1"), DstPort: 53})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	if _, ok := pc.(*packetConn).EnhancePacketConn.(xwanPacketConn); !ok {
+		t.Fatal("unexpected second deadline pipe")
+	}
+	done := make(chan error, 1)
+	go func() { _, _, _, err := pc.WaitReadFrom(); done <- err }()
+	if err = pc.SetReadDeadline(time.Now().Add(10 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case e := <-done:
+		if !errors.Is(e, os.ErrDeadlineExceeded) {
+			t.Fatal(e)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err = pc.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	to := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 1), Port: 53}
+	var first []byte
+	for i := range 2 {
+		b := bytes.Repeat([]byte{byte(i + 1)}, 4600)
+		if _, err = pc.WriteTo(b, to); err != nil {
+			t.Fatal(err)
+		}
+		data, put, from, err := pc.WaitReadFrom()
+		if err != nil || put != nil || !bytes.Equal(data, b) || from.String() != to.String() {
+			t.Fatalf("read %d: %d bytes from %v, %v", i, len(data), from, err)
+		}
+		if i == 0 {
+			first = data
+		}
+	}
+	if !bytes.Equal(first, bytes.Repeat([]byte{1}, 4600)) {
+		t.Fatal("a later read modified the first packet")
 	}
 }

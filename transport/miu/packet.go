@@ -42,6 +42,9 @@ func (c *Client) ListenPacket() (net.PacketConn, error) {
 	if closed {
 		return nil, ErrClientClosed
 	}
+	if c.cfg.DialUDP != nil && !c.cfg.DisableReuse {
+		return newHybridConn(c), nil
+	}
 	return &packetConn{
 		c:     c,
 		ready: make(chan struct{}),

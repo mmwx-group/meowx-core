@@ -43,6 +43,9 @@ type ClientConfig struct {
 	// Dial opens a connection to the server and completes the outer handshake on it. Ghost RAW is enabled
 	// automatically when the returned connection is a TLS 1.3 connection sitting directly on TCP.
 	Dial func(ctx context.Context) (net.Conn, error)
+	// DialUDP must use the same direct route and socket protection as Dial.
+	// Nil leaves the existing UoT-only behavior intact.
+	DialUDP func(context.Context, string, string) (net.Conn, error)
 	// LaneIdle is how long idle lanes beyond the newest four are kept (default 20s).
 	LaneIdle time.Duration
 	// MinIdle is how many idle lanes are kept warm during back-to-back bursts (default 1).

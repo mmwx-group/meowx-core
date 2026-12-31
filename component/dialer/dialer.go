@@ -250,8 +250,24 @@ func dualStackDialContext(ctx context.Context, dialFn dialFunc, network string, 
 	}
 
 	preferIPVersion := opt.prefer
-	fallbackTicker := time.NewTicker(dualStackFallbackTimeout)
-	defer fallbackTicker.Stop()
+	// A late fallback success must not have to wait for a second tick.
+	var elapsed bool
+	var wake <-chan time.Time
+	var cancelled <-chan struct{}
+	bounded := opt.familyWait > 0 && network == "tcp" && (opt.prefer == 4 || opt.prefer == 6)
+	if bounded {
+		budget := opt.familyWait
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline)/2 < budget {
+			budget = time.Until(deadline) / 2
+		}
+		timer := time.NewTimer(budget)
+		defer timer.Stop()
+		wake, cancelled = timer.C, ctx.Done()
+	} else {
+		fallbackTicker := time.NewTicker(dualStackFallbackTimeout)
+		defer fallbackTicker.Stop()
+		wake = fallbackTicker.C
+	}
 
 	results := make(chan dialResult)
 	returned := make(chan struct{})
@@ -295,7 +311,16 @@ func dualStackDialContext(ctx context.Context, dialFn dialFunc, network string, 
 loop:
 	for {
 		select {
-		case <-fallbackTicker.C:
+		case <-cancelled:
+			if fallback.Conn != nil {
+				_ = fallback.Conn.Close()
+			}
+			return nil, ctx.Err()
+		case <-wake:
+			if bounded {
+				elapsed = true
+				wake = nil
+			}
 			if fallback.error == nil && fallback.Conn != nil {
 				return fallback.Conn, nil
 			}
@@ -310,6 +335,9 @@ loop:
 							_ = fallback.Conn.Close()
 						}()
 					}
+					return res.Conn, nil
+				}
+				if elapsed {
 					return res.Conn, nil
 				}
 				fallback = res

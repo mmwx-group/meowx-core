@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -37,6 +38,7 @@ type option struct {
 	routingMark   int
 	network       int
 	prefer        int
+	familyWait    time.Duration
 	tfo           bool
 	mpTcp         bool
 	resolver      resolver.Resolver
@@ -73,6 +75,12 @@ func WithResolver(r resolver.Resolver) Option {
 	return func(opt *option) {
 		opt.resolver = r
 	}
+}
+
+// WithFamilyWait limits how long a TCP race may favor the preferred
+// address family. Both families start immediately. Zero keeps the default.
+func WithFamilyWait(budget time.Duration) Option {
+	return func(opt *option) { opt.familyWait = budget }
 }
 
 func WithPreferIPv4() Option {

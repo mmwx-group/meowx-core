@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/once"
+	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/netreset"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
@@ -70,7 +71,7 @@ func (m *Miu) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.
 	if err := m.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	// 一条 UoT 流，独占一条通道，首个数据包写出时开。
+	// 首包写出时探测原生 UDP，旧节点及前置代理沿用 UoT。
 	pc, err := m.client.ListenPacket()
 	if err != nil {
 		return nil, err
@@ -147,7 +148,7 @@ func NewMiu(option MiuOption) (*Miu, error) {
 		}),
 		option: &option,
 	}
-	outbound.dialer = option.NewDialer(outbound.DialOptions())
+	outbound.dialer = option.NewDialer(append(outbound.DialOptions(), dialer.WithFamilyWait(40*time.Millisecond)))
 
 	echConfig, err := option.ECHOpts.Parse()
 	if err != nil {
@@ -188,6 +189,7 @@ func NewMiu(option MiuOption) (*Miu, error) {
 	outbound.client, err = miu.NewClient(miu.ClientConfig{
 		PSK:        option.PSK,
 		Dial:       outbound.dialLane,
+		DialUDP:    outbound.dialer.DialContext,
 		LaneIdle:   time.Duration(option.IdleSessionTimeout) * time.Second,
 		MinIdle:    option.MinIdleSession,
 		RawMode:    rawMode,

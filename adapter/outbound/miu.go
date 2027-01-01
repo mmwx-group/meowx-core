@@ -63,6 +63,12 @@ func (m *Miu) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, er
 	if err != nil {
 		return nil, err
 	}
+	// Miu preserves its frame cursor across socket deadlines. The generic
+	// read shim would allocate a buffer and launch a goroutine per timed
+	// read, and could hide the timeout from the stale-lane check.
+	if m.option.DialerProxy == "" && m.option.DialerForAPI == nil {
+		return newConnWithNativeDeadline(c, m), nil
+	}
 	return NewConn(c, m), nil
 }
 

@@ -346,6 +346,8 @@ func (s *stream) replay(old *lane) bool {
 	}
 	if s.closed.Load() {
 		_ = nl.conn.SetDeadline(time.Now().Add(abortDrain))
+	} else if !s.rd.IsZero() && s.rd == s.wd {
+		_ = nl.conn.SetDeadline(s.rd)
 	} else {
 		if !s.rd.IsZero() {
 			_ = nl.conn.SetReadDeadline(s.rd)
@@ -603,6 +605,12 @@ func (s *stream) setDeadline(rd, wd *time.Time) error {
 		return nil
 	}
 	conn := s.lane.Load().conn
+	// SetDeadline passes the same pointer for both directions. Keep the
+	// update atomic on the underlying socket and let it share one timer.
+	if rd != nil && rd == wd {
+		_ = conn.SetDeadline(*rd)
+		return nil
+	}
 	if rd != nil {
 		_ = conn.SetReadDeadline(*rd)
 	}

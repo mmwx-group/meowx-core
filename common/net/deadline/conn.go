@@ -42,16 +42,22 @@ func NewConn(conn net.Conn) *Conn {
 	return c
 }
 
-// NewConnWithNativeReadDeadline preserves normal reads and SetDeadline.
-// Only an explicit SetReadDeadline switches to the stream's own deadline.
-// The stream must support interrupting and resuming a partial read.
+// NewConnWithNativeReadDeadline forwards reads and both kinds of deadline
+// directly. The stream must support interrupting and resuming a partial read.
+// It never starts a pipe reader and needs neither of the pipe channels.
 func NewConnWithNativeReadDeadline(conn net.Conn) *Conn {
-	c := NewConn(conn)
-	c.nativeReadDeadline = true
-	return c
+	return &Conn{
+		ExtendedConn:       bufio.NewExtendedConn(conn),
+		nativeReadDeadline: true,
+	}
 }
 
 func (c *Conn) Read(p []byte) (n int, err error) {
+	// Native readers never start a pipe read, so there is no cached
+	// result to drain, even while a deadline is being changed.
+	if c.nativeReadDeadline {
+		return c.ExtendedConn.Read(p)
+	}
 	select {
 	case result := <-c.resultCh:
 		if result != nil {
@@ -97,6 +103,9 @@ func (c *Conn) pipeRead(size int) {
 }
 
 func (c *Conn) ReadBuffer(buffer *buf.Buffer) (err error) {
+	if c.nativeReadDeadline {
+		return c.ExtendedConn.ReadBuffer(buffer)
+	}
 	select {
 	case result := <-c.resultCh:
 		if result != nil {
@@ -145,6 +154,9 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 }
 
 func (c *Conn) ReaderReplaceable() bool {
+	if c.nativeReadDeadline {
+		return true
+	}
 	select {
 	case result := <-c.resultCh:
 		c.resultCh <- result

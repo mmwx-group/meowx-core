@@ -7,6 +7,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/metacubex/sing/common/buf"
 )
 
 func TestNativeDeadlineOnlyOnExplicitReadDeadline(t *testing.T) {
@@ -75,5 +77,50 @@ func BenchmarkExplicitReadDeadline(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestNativeDeadlineCombinedReadBufferResume(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	c := NewConnWithNativeReadDeadline(a)
+	if !c.ReaderReplaceable() {
+		t.Fatal("native reader held a cache before its first read")
+	}
+	buffer := buf.NewSize(8)
+	defer buffer.Release()
+	if err := c.SetDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ReadBuffer(buffer); !errors.Is(err, os.ErrDeadlineExceeded) || buffer.Len() != 0 {
+		t.Fatalf("expired combined read: %v", err)
+	}
+	if err := c.SetDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	go func() { defer b.Close(); _, _ = b.Write([]byte("resumed")) }()
+	if err := c.ReadBuffer(buffer); err != nil || string(buffer.Bytes()) != "resumed" || !c.ReaderReplaceable() {
+		t.Fatalf("resumed: %q, %v", buffer.Bytes(), err)
+	}
+}
+
+func (immediateReadConn) SetDeadline(time.Time) error { return nil }
+
+func BenchmarkCombinedDeadline(b *testing.B) {
+	c := NewConnWithNativeReadDeadline(immediateReadConn{})
+	if err := c.SetDeadline(time.Now().Add(time.Minute)); err != nil {
+		b.Fatal(err)
+	}
+	scratch := make([]byte, 32*1024)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if n, err := c.Read(scratch); n != 1 || err != nil {
+			b.Fatal(n, err)
+		}
 	}
 }

@@ -54,6 +54,7 @@ type stream struct {
 	holdTimer *time.Timer
 
 	mu         sync.Mutex
+	reusedAt   time.Time // immutable, zero for fresh and UDP streams
 	replayable bool
 	swapping   bool
 	sawDown    bool
@@ -81,6 +82,9 @@ func (c *Client) open(ctx context.Context, open []byte, remote net.Addr, udp boo
 		upMorph:    newStreamMorph(&rng),
 		replayable: pooled,
 		laneUsed:   used,
+	}
+	if pooled && !udp {
+		s.reusedAt = time.Now()
 	}
 	s.lane.Store(l)
 	s.upScan = recScan{st: &s.state, dead: udp || !l.canSendRaw, follow: true, checkCH: true}
@@ -385,6 +389,7 @@ func (s *stream) Read(p []byte) (int, error) {
 			s.finish(false, true)
 			return 0, io.EOF
 		case errors.Is(err, os.ErrDeadlineExceeded) && !l.closed.Load():
+			s.discardUnansweredPeers(l)
 			if s.closed.Load() {
 				return 0, net.ErrClosed
 			}
@@ -404,6 +409,20 @@ func (s *stream) Read(p []byte) (int, error) {
 		}
 		s.rerr = err
 		return 0, err
+	}
+}
+
+// A deadline does not prove the current request failed. It may already have
+// reached the target. Only change what a *future* dial can take from the pool.
+func (s *stream) discardUnansweredPeers(l *lane) {
+	if s.reusedAt.IsZero() || time.Since(s.reusedAt) < time.Second || s.seenDown.Load() || s.upBytes.Load() == 0 {
+		return
+	}
+	s.mu.Lock()
+	same := s.replayable && !s.swapping && s.lane.Load() == l && !s.sawDown
+	s.mu.Unlock()
+	if same {
+		s.c.discardIdleBefore(l.network, s.reusedAt)
 	}
 }
 

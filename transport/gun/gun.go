@@ -19,6 +19,7 @@ import (
 	"github.com/metacubex/mihomo/common/buf"
 	"github.com/metacubex/mihomo/common/httputils"
 	"github.com/metacubex/mihomo/common/pool"
+	"github.com/metacubex/mihomo/component/netreset"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/vmess"
@@ -56,9 +57,11 @@ type Conn struct {
 	closeMutex sync.Mutex
 	closed     bool
 	onClose    func()
+	cancel     context.CancelFunc
 
 	// deadlines
-	deadline *time.Timer
+	deadline   *time.Timer
+	deadlineID uint64
 }
 
 type Config struct {
@@ -186,13 +189,24 @@ func (g *Conn) FrontHeadroom() int {
 	return 6 + binary.MaxVarintLen64
 }
 
-func (g *Conn) Close() error {
+func (g *Conn) Close() error { return g.closeIfCurrent(0) }
+
+func (g *Conn) closeIfCurrent(timer uint64) error {
 	g.closeMutex.Lock()
 	defer g.closeMutex.Unlock()
-	if g.closed {
+	if g.closed || (timer != 0 && g.deadlineID != timer) {
 		return nil
 	}
 	g.closed = true
+	if g.deadline != nil {
+		g.deadline.Stop()
+		g.deadline = nil
+	}
+	// Closing the request body alone does not wake a RoundTrip waiting for
+	// response headers. Cancel just this HTTP/2 stream, never its siblings.
+	if g.cancel != nil {
+		g.cancel()
+	}
 
 	var errorArr []error
 
@@ -225,21 +239,20 @@ func (g *Conn) SetReadDeadline(t time.Time) error  { return g.SetDeadline(t) }
 func (g *Conn) SetWriteDeadline(t time.Time) error { return g.SetDeadline(t) }
 
 func (g *Conn) SetDeadline(t time.Time) error {
-	if t.IsZero() {
-		if g.deadline != nil {
-			g.deadline.Stop()
-			g.deadline = nil
-		}
-		return nil
+	g.closeMutex.Lock()
+	defer g.closeMutex.Unlock()
+	if g.closed {
+		return net.ErrClosed
 	}
-	d := time.Until(t)
 	if g.deadline != nil {
-		g.deadline.Reset(d)
-		return nil
+		g.deadline.Stop()
+		g.deadline = nil
 	}
-	g.deadline = time.AfterFunc(d, func() {
-		g.Close()
-	})
+	g.deadlineID++
+	if !t.IsZero() {
+		id := g.deadlineID
+		g.deadline = time.AfterFunc(time.Until(t), func() { _ = g.closeIfCurrent(id) })
+	}
 	return nil
 }
 
@@ -250,6 +263,7 @@ type Transport struct {
 	cancel    context.CancelFunc
 	closeOnce sync.Once
 	count     atomic.Int64
+	retired   atomic.Bool
 }
 
 func (t *Transport) Close() error {
@@ -329,7 +343,23 @@ func ServiceNameToPath(serviceName string) string {
 	return "/" + serviceName + "/Tun"
 }
 
+func (t *Transport) retire() {
+	t.retired.Store(true)
+	if t.count.Load() == 0 {
+		_ = t.Close()
+	}
+}
+
+var errRetired = errors.New("gRPC transport retired")
+
 func (t *Transport) Dial() (net.Conn, error) {
+	t.count.Add(1)
+	if t.retired.Load() {
+		if t.count.Add(-1) == 0 {
+			_ = t.Close()
+		}
+		return nil, errRetired
+	}
 	serviceName := "GunService"
 	if t.cfg.ServiceName != "" {
 		serviceName = t.cfg.ServiceName
@@ -358,10 +388,12 @@ func (t *Transport) Dial() (net.Conn, error) {
 		ProtoMinor: 0,
 		Header:     header,
 	}
-	request = request.WithContext(t.ctx)
+	ctx, cancel := context.WithCancel(t.ctx)
+	request = request.WithContext(ctx)
 	initStarted := make(chan struct{})
 
 	conn := &Conn{
+		cancel: cancel,
 		initFn: func(addr *httputils.NetAddr) (io.ReadCloser, error) {
 			close(initStarted)
 			request = request.WithContext(httputils.NewAddrContext(addr, request.Context()))
@@ -374,8 +406,17 @@ func (t *Transport) Dial() (net.Conn, error) {
 		writer: writer,
 	}
 
-	t.count.Add(1)
-	conn.onClose = func() { t.count.Add(-1) }
+	started := time.Now()
+	conn.onClose = func() {
+		// A reused transport that never returned headers must not keep accepting
+		// new calls after a failed request. Leave in-flight streams alone.
+		if conn.reader == nil && time.Since(started) >= time.Second {
+			t.retired.Store(true)
+		}
+		if t.count.Add(-1) == 0 && t.retired.Load() {
+			_ = t.Close()
+		}
+	}
 
 	go conn.Init()
 
@@ -387,6 +428,8 @@ func (t *Transport) Dial() (net.Conn, error) {
 }
 
 type Client struct {
+	unregister     func()
+	closed         bool
 	mutex          sync.Mutex
 	maxConnections int
 	minStreams     int
@@ -399,21 +442,45 @@ func NewClient(maker func() *Transport, maxConnections, minStreams, maxStreams i
 	if maxConnections == 0 && minStreams == 0 && maxStreams == 0 {
 		maxConnections = 1
 	}
-	return &Client{
+	client := &Client{
 		maxConnections: maxConnections,
 		minStreams:     minStreams,
 		maxStreams:     maxStreams,
 		maker:          maker,
 	}
+	client.unregister = netreset.Register(client.resetNetwork)
+	return client
+}
+
+func (c *Client) resetNetwork() {
+	c.mutex.Lock()
+	old := c.transports
+	c.transports = nil
+	c.mutex.Unlock()
+	for _, t := range old {
+		t.retire()
+	}
 }
 
 func (c *Client) Dial() (net.Conn, error) {
-	return c.getTransport().Dial()
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.closed {
+		return nil, net.ErrClosed
+	}
+	for {
+		conn, err := c.getTransportLocked().Dial()
+		if err != errRetired {
+			return conn, err
+		}
+	}
 }
 
 func (c *Client) Close() error {
+	c.unregister()
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
+	c.closed = true
 	var errs []error
 	for _, t := range c.transports {
 		if err := t.Close(); err != nil {
@@ -424,15 +491,22 @@ func (c *Client) Close() error {
 	return errors.Join(errs...)
 }
 
-func (c *Client) getTransport() *Transport {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
+func (c *Client) getTransportLocked() *Transport {
 	var transport *Transport
+	keep := c.transports[:0]
 	for _, t := range c.transports {
+		if t.retired.Load() {
+			continue
+		}
+		keep = append(keep, t)
 		if transport == nil || t.count.Load() < transport.count.Load() {
 			transport = t
 		}
 	}
+	for i := len(keep); i < len(c.transports); i++ {
+		c.transports[i] = nil
+	}
+	c.transports = keep
 	if transport == nil {
 		return c.newTransportLocked()
 	}

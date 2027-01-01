@@ -148,8 +148,9 @@ type Conn struct {
 	connIDManager   *connIDManager
 	connIDGenerator *connIDGenerator
 
-	rttStats  *utils.RTTStats
-	connStats utils.ConnectionStats
+	rttStats      *utils.RTTStats
+	connStats     utils.ConnectionStats
+	ackedProgress atomic.Uint64
 
 	cryptoStreamManager   *cryptoStreamManager
 	sentPacketHandler     ackhandler.SentPacketHandler
@@ -793,6 +794,12 @@ func (c *Conn) ConnectionState() ConnectionState {
 	c.connState.SupportsStreamResetPartialDelivery.Local = c.config.EnableStreamResetPartialDelivery
 	c.connState.GSO = c.conn.capabilities().GSO
 	return c.connState
+}
+
+// AckProgress returns sent packet and fresh 1-RTT acknowledgement counters.
+// The connection loop is the only writer of the latter.
+func (c *Conn) AckProgress() (sent, acked uint64) {
+	return c.connStats.PacketsSent.Load(), c.ackedProgress.Load()
 }
 
 // ConnectionStats contains statistics about the QUIC connection
@@ -2132,6 +2139,7 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 	if !acked1RTTPacket {
 		return nil
 	}
+	c.ackedProgress.Add(1)
 	// On the client side: If the packet acknowledged a 1-RTT packet, this confirms the handshake.
 	// This is only possible if the ACK was sent in a 1-RTT packet.
 	// This is an optimization over simply waiting for a HANDSHAKE_DONE frame, see section 4.1.2 of RFC 9001.

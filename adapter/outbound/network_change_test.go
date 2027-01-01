@@ -32,11 +32,14 @@ func TestXwanNetworkChange(t *testing.T) {
 	if err != nil || first != same {
 		t.Fatal("no reuse before handover", err)
 	}
+	first.lease.release()
+	same.lease.release()
 	netreset.Run()
 	next, err := proxy.client(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer next.lease.release()
 	if next == first {
 		t.Fatal("xwan reused a QUIC connection from the previous network")
 	}

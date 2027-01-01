@@ -193,7 +193,7 @@ func TestXwanPacketDeadlineAndOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pc.Close()
-	if _, ok := pc.(*packetConn).EnhancePacketConn.(xwanPacketConn); !ok {
+	if _, ok := pc.(*packetConn).EnhancePacketConn.(*xwanPacketConn); !ok {
 		t.Fatal("unexpected second deadline pipe")
 	}
 	done := make(chan error, 1)

@@ -466,6 +466,34 @@ func (c *Client) sweep() {
 	}
 }
 
+// Leave newer dials, streams returned since this request began, and all
+// other network generations alone. Never close a socket while holding mu.
+func (c *Client) discardIdleBefore(network uint64, before time.Time) {
+	c.mu.Lock()
+	if network != c.network {
+		c.mu.Unlock()
+		return
+	}
+	var stale []*lane
+	keep := c.idle[:0]
+	for _, it := range c.idle {
+		if it.since.After(before) {
+			keep = append(keep, it)
+		} else {
+			stale = append(stale, it.l)
+		}
+	}
+	for i := len(keep); i < len(c.idle); i++ {
+		c.idle[i] = idleLane{}
+	}
+	c.idle = keep
+	c.armSweepLocked(time.Now())
+	c.mu.Unlock()
+	for _, l := range stale {
+		l.close()
+	}
+}
+
 // ResetNetwork invalidates idle lanes as well as lanes still dialing or
 // draining. Active streams finish normally and cannot repopulate the pool.
 func (c *Client) ResetNetwork() { c.closeIdle(true) }

@@ -7,11 +7,13 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/netreset"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -32,8 +34,17 @@ const defaultHopInterval = 30
 type Hysteria2 struct {
 	*Base
 
-	option *Hysteria2Option
-	client *hysteria2.Client
+	option          *Hysteria2Option
+	mu              sync.Mutex
+	current         *hysteriaSession
+	newSession      func() (*hysteriaSession, error)
+	unregisterReset func()
+	closed          bool
+}
+
+type hysteriaSession struct {
+	*hysteria2.Client
+	lease quicLease
 }
 
 type Hysteria2Option struct {
@@ -90,33 +101,80 @@ type Hysteria2RealmOption struct {
 }
 
 func (h *Hysteria2) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
-	c, err := h.client.DialConn(ctx, M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
+	session, err := h.acquire()
 	if err != nil {
 		return nil, err
 	}
-	return NewConn(c, h), nil
+	c, err := session.DialConn(ctx, M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
+	if err != nil {
+		session.lease.release()
+		return nil, err
+	}
+	return NewConn(&leasedStream{Conn: c, lease: &session.lease}, h), nil
 }
 
 func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
 	if err = h.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	pc, err := h.client.ListenPacket(ctx)
+	session, err := h.acquire()
 	if err != nil {
 		return nil, err
 	}
+	pc, err := session.ListenPacket(ctx)
+	if err != nil {
+		session.lease.release()
+		return nil, err
+	}
 	if pc == nil {
+		session.lease.release()
 		return nil, errors.New("packetConn is nil")
 	}
-	return NewPacketConn(N.NewThreadSafePacketConn(pc), h), nil
+	return NewPacketConn(N.NewThreadSafePacketConn(&leasedPacket{PacketConn: pc, lease: &session.lease}), h), nil
 }
 
-// Close implements C.ProxyAdapter
-func (h *Hysteria2) Close() error {
-	if h.client != nil {
-		return h.client.CloseWithError(errors.New("proxy removed"))
+// A new library client owns a separate cached QUIC connection. The old
+// one may still be serving streams, so don't call CloseWithError on reset.
+func (h *Hysteria2) acquire() (*hysteriaSession, error) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	old := h.current
+	if old != nil && old.lease.acquire() {
+		h.mu.Unlock()
+		return old, nil
+	}
+	next, err := h.newSession()
+	if err == nil {
+		next.lease.acquire()
+		h.current = next
+	}
+	h.mu.Unlock()
+	if err == nil && old != nil {
+		_ = old.lease.retire()
+	}
+	return next, err
+}
+
+func (h *Hysteria2) resetSession(closing bool) error {
+	h.mu.Lock()
+	if closing {
+		h.closed = true
+	}
+	old := h.current
+	h.current = nil
+	h.mu.Unlock()
+	if old != nil {
+		return old.lease.retire()
 	}
 	return nil
+}
+
+func (h *Hysteria2) Close() error {
+	h.unregisterReset()
+	return h.resetSession(true)
 }
 
 // ProxyInfo implements C.ProxyAdapter
@@ -221,13 +279,6 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		UdpMTU:             option.UdpMTU,
 		ServerAddress:      M.ParseSocksaddr(addr),
 		PacketListener:     outbound.dialer,
-		QuicDialer: qtls.QuicDialerFunc(func(ctx context.Context, addr string, dialer qtls.PacketDialer, tlsCfg *tls.Config, cfg *quic.Config, early bool) (net.PacketConn, *quic.Conn, error) {
-			err := echConfig.ClientHandle(ctx, tlsCfg)
-			if err != nil {
-				return nil, nil, err
-			}
-			return common.DialQuic(ctx, addr, outbound.DialOptions(), dialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
-		}),
 		SetBBRCongestion: func(quicConn *quic.Conn) {
 			common.SetCongestionController(quicConn, "bbr", option.CWND, option.BBRProfile)
 		},
@@ -311,11 +362,33 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		}
 	}
 
-	client, err := hysteria2.NewClient(clientOptions)
+	outbound.newSession = func() (*hysteriaSession, error) {
+		current := &hysteriaSession{}
+		opts := clientOptions
+		opts.TLSConfig = clientOptions.TLSConfig.Clone()
+		opts.QUICConfig = clientOptions.QUICConfig.Clone()
+		opts.QuicDialer = qtls.QuicDialerFunc(func(ctx context.Context, addr string, dialer qtls.PacketDialer, tlsCfg *tls.Config, cfg *quic.Config, early bool) (net.PacketConn, *quic.Conn, error) {
+			if err := echConfig.ClientHandle(ctx, tlsCfg); err != nil {
+				return nil, nil, err
+			}
+			pc, q, err := common.DialQuic(ctx, addr, outbound.DialOptions(), dialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
+			if err == nil {
+				current.lease.bind(q)
+			}
+			return pc, q, err
+		})
+		client, err := hysteria2.NewClient(opts)
+		if err != nil {
+			return nil, err
+		}
+		current.Client = client
+		current.lease.close = func() error { return client.CloseWithError(net.ErrClosed) }
+		return current, nil
+	}
+	outbound.current, err = outbound.newSession()
 	if err != nil {
 		return nil, err
 	}
-	outbound.client = client
-
+	outbound.unregisterReset = netreset.Register(func() { _ = outbound.resetSession(false) })
 	return outbound, nil
 }

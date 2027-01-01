@@ -41,7 +41,7 @@ type Xwan struct {
 	lock            chan struct{} // 同一个节点只拨一次，等待者可单独取消
 	mu              sync.Mutex    // 换网时不等正在进行的握手
 	cancelDial      context.CancelFunc
-	session         *xwan.Client
+	session         *xwanSession
 	closed          bool
 }
 
@@ -137,7 +137,12 @@ func NewXwan(option XwanOption) (*Xwan, error) {
 	return outbound, nil
 }
 
-func (x *Xwan) client(ctx context.Context) (*xwan.Client, error) {
+type xwanSession struct {
+	*xwan.Client
+	lease quicLease
+}
+
+func (x *Xwan) client(ctx context.Context) (*xwanSession, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -149,14 +154,19 @@ func (x *Xwan) client(ctx context.Context) (*xwan.Client, error) {
 		x.mu.Unlock()
 		return nil, net.ErrClosed
 	}
-	if s := x.session; s != nil && s.Context().Err() == nil {
+	old := x.session
+	if s := old; s != nil && s.lease.acquire() {
 		x.mu.Unlock()
 		return s, nil
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	x.cancelDial = cancel
+	x.session = nil
 	x.mu.Unlock()
+	if old != nil {
+		_ = old.lease.retire()
+	}
 	session, err := xwan.NewClient(ctx, xwan.ClientConfig{
 		Password: x.option.Password,
 		Rate:     int64(utils.StringToBps(x.option.Down)) * 8,
@@ -179,11 +189,18 @@ func (x *Xwan) client(ctx context.Context) (*xwan.Client, error) {
 		_ = session.Close()
 		return nil, err
 	}
-	x.session = session
+	current := &xwanSession{Client: session}
+	current.lease.close = session.Close
+	current.lease.bind(session.QUIC())
+	if !current.lease.acquire() {
+		_ = session.Close()
+		return nil, net.ErrClosed
+	}
+	x.session = current
 	if len(x.ports) > 0 {
 		go x.hopLoop(session.QUIC())
 	}
-	return session, nil
+	return current, nil
 }
 
 func (x *Xwan) port() int {
@@ -257,9 +274,10 @@ func (x *Xwan) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, e
 	}
 	c, err := client.Dial(ctx, metadata.RemoteAddress())
 	if err != nil {
+		client.lease.release()
 		return nil, err
 	}
-	return NewConn(c, x), nil
+	return NewConn(&leasedStream{Conn: c, lease: &client.lease}, x), nil
 }
 
 // ListenPacketContext implements C.ProxyAdapter
@@ -273,11 +291,12 @@ func (x *Xwan) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C
 	}
 	pc, err := client.ListenPacket()
 	if err != nil {
+		client.lease.release()
 		return nil, err
 	}
 	// XWAN wakes blocked reads on deadline changes. A second deadline
 	// pipe would allocate a goroutine and a full-size read buffer per packet.
-	return packetConnWithDeadline(xwanPacketConn{pc}, x), nil
+	return packetConnWithDeadline(&xwanPacketConn{PacketConn: pc, lease: &client.lease}, x), nil
 }
 
 // ProxyInfo implements C.ProxyAdapter
@@ -305,22 +324,32 @@ func (x *Xwan) resetSession(closing bool) error {
 	x.session = nil
 	x.mu.Unlock()
 	if old != nil {
-		return old.Close()
+		return old.lease.retire()
 	}
 	return nil
 }
 
 // xwanPacketConn 把服务端报的来源地址换成内核要的 *net.UDPAddr。
-type xwanPacketConn struct{ *xwan.PacketConn }
+type xwanPacketConn struct {
+	*xwan.PacketConn
+	lease *quicLease
+	once  sync.Once
+}
 
-func (c xwanPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+func (c *xwanPacketConn) Close() error {
+	var err error
+	c.once.Do(func() { err = c.PacketConn.Close(); c.lease.release() })
+	return err
+}
+
+func (c *xwanPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	data, _, from, err := c.WaitReadFrom()
 	return copy(b, data), from, err
 }
 
 // ReadPacket transfers the payload to the caller, so no release callback
 // or intermediate receive buffer is needed.
-func (c xwanPacketConn) WaitReadFrom() ([]byte, func(), net.Addr, error) {
+func (c *xwanPacketConn) WaitReadFrom() ([]byte, func(), net.Addr, error) {
 	for {
 		data, from, err := c.ReadPacket()
 		if err != nil {

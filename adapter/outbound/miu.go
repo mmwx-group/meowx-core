@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/metacubex/mihomo/common/net/deadline"
 	"github.com/metacubex/mihomo/common/once"
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/netreset"
@@ -63,11 +64,11 @@ func (m *Miu) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, er
 	if err != nil {
 		return nil, err
 	}
-	// Miu preserves its frame cursor across socket deadlines. The generic
-	// read shim would allocate a buffer and launch a goroutine per timed
-	// read, and could hide the timeout from the stale-lane check.
+	// Direct Miu keeps its frame cursor across read timeouts. Forward an
+	// explicit read deadline so the stream can detect unanswered pooled
+	// lanes without a goroutine and a temporary buffer for every read.
 	if m.option.DialerProxy == "" && m.option.DialerForAPI == nil {
-		return newConnWithNativeDeadline(c, m), nil
+		c = deadline.NewConnWithNativeReadDeadline(c)
 	}
 	return NewConn(c, m), nil
 }

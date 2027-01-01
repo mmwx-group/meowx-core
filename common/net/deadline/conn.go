@@ -19,11 +19,12 @@ type connReadResult struct {
 
 type Conn struct {
 	network.ExtendedConn
-	deadline     atomic.TypedValue[time.Time]
-	pipeDeadline PipeDeadline
-	disablePipe  atomic.Bool
-	inRead       atomic.Bool
-	resultCh     chan *connReadResult
+	deadline           atomic.TypedValue[time.Time]
+	pipeDeadline       PipeDeadline
+	disablePipe        atomic.Bool
+	inRead             atomic.Bool
+	nativeReadDeadline bool
+	resultCh           chan *connReadResult
 }
 
 func IsConn(conn any) bool {
@@ -38,6 +39,15 @@ func NewConn(conn net.Conn) *Conn {
 		resultCh:     make(chan *connReadResult, 1),
 	}
 	c.resultCh <- nil
+	return c
+}
+
+// NewConnWithNativeReadDeadline preserves normal reads and SetDeadline.
+// Only an explicit SetReadDeadline switches to the stream's own deadline.
+// The stream must support interrupting and resuming a partial read.
+func NewConnWithNativeReadDeadline(conn net.Conn) *Conn {
+	c := NewConn(conn)
+	c.nativeReadDeadline = true
 	return c
 }
 
@@ -125,7 +135,7 @@ func (c *Conn) ReadBuffer(buffer *buf.Buffer) (err error) {
 func (c *Conn) SetReadDeadline(t time.Time) error {
 	if c.disablePipe.Load() {
 		return c.ExtendedConn.SetReadDeadline(t)
-	} else if c.inRead.Load() {
+	} else if c.nativeReadDeadline || c.inRead.Load() {
 		c.disablePipe.Store(true)
 		return c.ExtendedConn.SetReadDeadline(t)
 	}

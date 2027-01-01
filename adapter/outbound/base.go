@@ -290,12 +290,6 @@ func NewConn(c net.Conn, a C.ProxyAdapter) C.Conn {
 	default:
 		c = N.NewDeadlineConn(c) // most conn from outbound can't handle readDeadline correctly
 	}
-	return newConnWithNativeDeadline(c, a)
-}
-
-// newConnWithNativeDeadline keeps deadline handling on the underlying stream.
-// Only use this directly if a pending Read can be interrupted and resumed.
-func newConnWithNativeDeadline(c net.Conn, a C.ProxyAdapter) C.Conn {
 	cc := &conn{N.NewExtendedConn(c), nil, nil, a.Addr()}
 	cc.AppendToChains(a)
 	return cc
